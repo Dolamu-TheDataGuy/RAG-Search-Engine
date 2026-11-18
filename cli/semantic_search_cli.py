@@ -5,24 +5,42 @@ from semantic_search import embed_query, verify_embedding, verify_model, embed_t
 def main():
     parser = argparse.ArgumentParser(description="Semantic Search CLI")
     subparsers = parser.add_subparsers(dest="command", help="Available commands")
+    
+    # Add subparsers for each command - verify model
     subparsers.add_parser("verify", help="Get term frequency for a document and term")
+    
+    # Add subparser for embedding in chunks
     embed_chunk_parser = subparsers.add_parser("embed_chunks", help="Generate embeddings for document chunks")
+    
+    # Add subparser for embedding text
     embed_text_parser = subparsers.add_parser("embed_text", help="Generate embedding for a given text")
     embed_text_parser.add_argument("text", type=str, help="Text to generate embedding for")
+    
+    # Add subparser for verifying embeddings
     subparsers.add_parser("verify_embeddings", help="Verify if our embeddings are correct")
+    
+    
+    # Add subparser for embedding a query
     embed_query_parser = subparsers.add_parser("embedquery", help="Generate embedding for a query")
     embed_query_parser.add_argument("query", type=str, help="Query to generate embedding for")
+    
+    # Add subparser for searching
     search_parser = subparsers.add_parser("search", help="Search movies using semantic search")
     search_parser.add_argument("query", type=str, help="Search query")
     search_parser.add_argument("--limit", type=int, nargs="?", default=5, help="Maximum number of results to return")
+    
+    # Add subparser for chunking
     chunking_parser = subparsers.add_parser("chunk", help="Test chunking of documents")
     chunking_parser.add_argument("text", type=str, help="Text to chunk")
     chunking_parser.add_argument("--chunk-size", type=int, nargs="?", default=200, help="Size of each chunk")
     chunking_parser.add_argument("--overlap", type=int, nargs="?", default=20, help="Overlap between chunks")
-    semanctic_chunk_parser = subparsers.add_parser("semantic_chunk", help="Test semantic chunking of documents")
-    semanctic_chunk_parser.add_argument("text", type=str, help="Text to chunk")
-    semanctic_chunk_parser.add_argument("--max-chunk-size", type=int, nargs="?", default=4, help="Size of each chunk")
-    semanctic_chunk_parser.add_argument("--overlap", type=int, nargs="?", default=0, help="Overlap between chunks")
+    
+    
+    # Add subparser for semantic chunking
+    semantic_chunk_parser = subparsers.add_parser("semantic_chunk", help="Test semantic chunking of documents")
+    semantic_chunk_parser.add_argument("text", type=str, help="Text to chunk")
+    semantic_chunk_parser.add_argument("--max-chunk-size", type=int, nargs="?", default=4, help="Size of each chunk")
+    semantic_chunk_parser.add_argument("--overlap", type=int, nargs="?", default=0, help="Overlap between chunks")
 
     args = parser.parse_args()
 

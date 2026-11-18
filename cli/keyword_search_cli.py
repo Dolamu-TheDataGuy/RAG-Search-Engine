@@ -24,27 +24,50 @@ def main() -> None:
     """
     parser = argparse.ArgumentParser(description="Keyword Search CLI")
     subparsers = parser.add_subparsers(dest="command", help="Available commands")
-    subparsers.add_parser("build", help="Build Inverted index algorithm")
+    
+    
+    # Search command parser --> Takes a query string as an argument
     search_parser = subparsers.add_parser("search", help="Search movies using BM25")
     search_parser.add_argument("query", type=str, help="Search query")
+    
+    
+    #Build command parser --> No arguments needed for build command
+    subparsers.add_parser("build", help="Build Inverted index algorithm")
+    
+    #tf command parser --> Takes a document ID and term as arguments
     tf_parser = subparsers.add_parser("tf", help="Get term frequency for a document and term")
     tf_parser.add_argument("doc_id", type=int, help="Document ID")
     tf_parser.add_argument("term", type=str, help="Term to get frequency for")
+    
+    # idf command parser --> Takes a term as an argument
     idf_parser = subparsers.add_parser("idf", help="Get inverse document frequency for a term")
     idf_parser.add_argument("term", type=str, help="Term to get IDF for")
+    
+    
+    # tfidf command parser --> Takes a document ID and term as arguments
     tfidf_parser = subparsers.add_parser("tfidf", help="Get TF-IDF score for a document and term")
     tfidf_parser.add_argument("doc_id", type=int, help="Document ID")
     tfidf_parser.add_argument("term", type=str, help="Term to get TF-IDF score for")
+    
+    # BM25 IDF command parser --> Takes a term as an argument
     bm25_idf_parser = subparsers.add_parser("bm25idf", help="Get BM25 IDF score for a given term")
     bm25_idf_parser.add_argument("term", type=str, help="Term to get BM25 IDF score for")
+    
+    
+    # BM25 TF command parser --> Takes a document ID and term as arguments, with optional k1 and b parameters
     bm25_tf_parser = subparsers.add_parser("bm25tf", help="Get BM25 TF score for a given document ID and term")
     bm25_tf_parser.add_argument("doc_id", type=int, help="Document ID")
     bm25_tf_parser.add_argument("term", type=str, help="Term to get BM25 TF score for")
     bm25_tf_parser.add_argument("k1", type=float, nargs='?', default=BM25_K1, help="Tunable BM25 K1 parameter")
     bm25_tf_parser.add_argument("b", type=float, nargs="?", default=BM25_B, help="Tunable BM25 b parameter")
+    
+    
+    # BM25 Search command parser --> Takes a query string and optional limit as arguments
     bm25search_parser = subparsers.add_parser("bm25search", help="Search movies using full BM25 scoring")
     bm25search_parser.add_argument("query", type=str, help="Search query")
     bm25search_parser.add_argument("limit", type=int, nargs="?", default=DEFAULT_SEARCH_LIMIT, help="Maximum number of results to return")
+    
+    
     args = parser.parse_args()
 
     match args.command:

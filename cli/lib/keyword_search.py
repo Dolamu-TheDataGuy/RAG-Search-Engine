@@ -11,41 +11,75 @@ from lib.search_utils import DEFAULT_SEARCH_LIMIT, load_movies, load_stopwords, 
 
 
 def search_command(query: str, limit: int = DEFAULT_SEARCH_LIMIT) -> list[dict]:
-    """Search for movies whose titles partially match the query.
+    idx = InvertedIndex()
+    idx.load()
+    query_tokens = tokenize_text(query)
+    seen, results = set(), []
+   
+    for query_token in query_tokens:
+        matching_doc_ids = idx.get_documents(query_token)
+        for doc_id in matching_doc_ids:
+            if doc_id in seen:
+                continue
+            seen.add(doc_id)
+            doc_content = idx.docmap[doc_id]
+            results.append(doc_content)
+            if len(results) >= limit:
+                return results
+    return results
 
-    Strips punctuation from both the query and movie titles before
-    performing a partial token match. Returns up to ``limit`` results.
+def has_matching_tokens(query_tokens: list[str], title_tokens: list[str]) -> bool:
+    for query_token in query_tokens:
+        for title_token in title_tokens:
+            if query_token in title_token:
+                return True
+    return False
+
+
+def preprocess_text(text: str) -> str:
+    text = text.lower()
+    text = text.translate(str.maketrans("", "", string.punctuation))
+    return text
+
+
+def tokenize_text(text: str) -> list[str]:
+    """
+    Converts raw text into a list of stemmed tokens with stopwords removed.
+
+    Pipeline: preprocess → split → filter empty → remove stopwords → stem
 
     Args:
-        query (str): The search query.
-        limit (int): Maximum number of results to return.
-            Defaults to ``DEFAULT_SEARCH_LIMIT``.
+        text (str): Raw input string to tokenize.
 
     Returns:
-        list[dict]: A list of matching movie records.
+        list[str]: Stemmed tokens ready for RAG indexing or search.
+
+    Example:
+        >>> tokenize_text("The running foxes are quickly jumping")
+        ['run', 'fox', 'quickly', 'jump']
     """
-    results = []
+    text = preprocess_text(text)
+    tokens = text.split()
+    valid_tokens = []
 
-    idx = InvertedIndex()
-    try:
-        idx.load()
-    except FileNotFoundError:
-        print("Index file is missing")
-        return []
+    for token in tokens:
+        if token:
+            valid_tokens.append(token)
 
-    query_tokens = tokenize_text(query)
-    seen_id = set()
-    if query_tokens:
-        for query_token in query_tokens:
-            doc_ids = idx.get_documents(query_token)
+    stopwords = load_stopwords()
+    filtered_words = []
 
-            for id in doc_ids:
-                if id not in seen_id:
-                    seen_id.add(id)
-                    results.append(idx.docmap[id])
-                    if len(results) >= limit:
-                        return results
-    return results
+    for word in valid_tokens:
+        if word not in stopwords:
+            filtered_words.append(word)
+
+    stemmer = PorterStemmer()
+    stemmed_words = []
+
+    for word in filtered_words:
+        stemmed_words.append(stemmer.stem(word))
+
+    return stemmed_words
 
 
 def build_command() -> None:
@@ -55,7 +89,6 @@ def build_command() -> None:
     idx = InvertedIndex()
     idx.build()
     idx.save()
-
 
 def tf_command(doc_id: int, term: str) -> int:
     """
@@ -125,87 +158,6 @@ def bm25_search_command(query, limit=DEFAULT_SEARCH_LIMIT) -> list[dict]:
     return idx.bm25_search(query, limit)
 
 
-def has_matching_tokens(query_tokens: list[str], title_tokens: list[str]) -> bool:
-    """
-    Checks if any query token is a substring match against any title token.
-
-    Args:
-        query_tokens (list[str]): Tokenized search query.
-        title_tokens (list[str]): Tokenized document title.
-
-    Returns:
-        bool: True if at least one match is found, False otherwise.
-
-    Example:
-        >>> has_matching_tokens(["run", "fox"], ["fox", "jump"])
-        True
-    """
-    for query_token in query_tokens:
-        for title_token in title_tokens:
-            if query_token in title_token:
-                return True
-    return False
-
-
-def preprocess_text(text: str) -> str:
-    """
-    Normalizes raw text by lowercasing and stripping punctuation.
-
-    Args:
-        text (str): Raw input string.
-
-    Returns:
-        str: Cleaned, lowercased text with punctuation removed.
-
-    Example:
-        >>> preprocess_text("Hello, World!")
-        'hello world'
-    """
-    text = text.lower()
-    text = text.translate(str.maketrans("", "", string.punctuation))
-    return text
-
-
-def tokenize_text(text: str) -> list[str]:
-    """
-    Converts raw text into a list of stemmed tokens with stopwords removed.
-
-    Pipeline: preprocess → split → filter empty → remove stopwords → stem
-
-    Args:
-        text (str): Raw input string to tokenize.
-
-    Returns:
-        list[str]: Stemmed tokens ready for RAG indexing or search.
-
-    Example:
-        >>> tokenize_text("The running foxes are quickly jumping")
-        ['run', 'fox', 'quickly', 'jump']
-    """
-    text = preprocess_text(text)
-    tokens = text.split()
-    valid_tokens = []
-
-    for token in tokens:
-        if token:
-            valid_tokens.append(token)
-
-    stopwords = load_stopwords()
-    filtered_words = []
-
-    for word in valid_tokens:
-        if word not in stopwords:
-            filtered_words.append(word)
-
-    stemmer = PorterStemmer()
-    stemmed_words = []
-
-    for word in filtered_words:
-        stemmed_words.append(stemmer.stem(word))
-
-    return stemmed_words
-
-
 class InvertedIndex:
     """
     Inverted index for keyword-based document retrieval.
@@ -217,9 +169,9 @@ class InvertedIndex:
         index (defaultdict[str, set]): Maps tokens to sets of doc IDs.
         docmap (dict): Maps doc IDs to movie objects from movies.json.
         term_frequencies (defaultdict[int, Counter]): Maps doc IDs to token frequency counters.
-        index_path (str): Cache path for the index.
-        docmap_path (str): Cache path for the docmap.
-        term_frequencies_path (str): Cache path for term frequencies.
+        index_path (str): Cache path for the index.  (url to the file)
+        docmap_path (str): Cache path for the docmap.  (url to the file)
+        term_frequencies_path (str): Cache path for term frequencies. (url to the file)
     """
 
     def __init__(self):
@@ -231,7 +183,6 @@ class InvertedIndex:
         self.term_frequencies = defaultdict(Counter)
         self.doc_lengths = {}
         self.doc_lengths_path = os.path.join(CACHE_DIR, "doc_lengths.pkl")
-        
 
     def __add_document(self, doc_id: int, text: str) -> None:
         """
@@ -250,7 +201,6 @@ class InvertedIndex:
         term_counter = Counter(tokens)
         self.term_frequencies[doc_id] = term_counter
 
-
     def get_documents(self, term: str) -> list[int]:
         """
         Returns sorted doc IDs containing the given term.
@@ -268,6 +218,63 @@ class InvertedIndex:
         doc_ids = self.index.get(token, set())
         return sorted(doc_ids)
 
+    def build(self) -> None:
+        """
+        Loads movies and builds the index and docmap from scratch.
+        """
+        movies = load_movies()
+
+        for movie in movies:
+            self.docmap[movie["id"]] = movie
+            self.__add_document(movie["id"], f"{movie['title']} {movie['description']}")
+
+    def save(self) -> None:
+        """
+        Persists the index, docmap, and term frequencies to disk as pickle files.
+        """
+        os.makedirs(CACHE_DIR, exist_ok=True)
+
+        with open(self.index_path, "wb") as f:
+            pickle.dump(self.index, f)
+
+        with open(self.docmap_path, "wb") as f:
+            pickle.dump(self.docmap, f)
+
+        with open(self.term_frequencies_path, "wb") as f:
+            pickle.dump(self.term_frequencies, f)
+
+        with open(self.doc_lengths_path, "wb") as f:
+            pickle.dump(self.doc_lengths, f)
+
+    def load(self) -> None:
+        """
+        Loads the index, docmap, and term frequencies from cached pickle files.
+    
+        Raises:
+            FileNotFoundError: If any of the cache files are missing.
+        """
+        try:
+            with open(self.index_path, "rb") as f:
+                self.index = pickle.load(f)
+
+            with open(self.docmap_path, "rb") as f:
+                self.docmap = pickle.load(f)
+
+            with open(self.term_frequencies_path, "rb") as f:
+                self.term_frequencies = pickle.load(f)
+
+            with open(self.doc_lengths_path, "rb") as f:
+                self.doc_lengths = pickle.load(f)
+
+        except FileNotFoundError:
+            raise FileNotFoundError("File does not exist")
+
+    def __get_avg_doc_length(self) -> float:
+        if not self.doc_lengths:
+            return 0.0
+        total_length = sum(self.doc_lengths.values())
+        avg_length = total_length / len(self.doc_lengths)
+        return avg_length
 
     def get_tf(self, doc_id: int, term: str) -> int:
         """
@@ -287,7 +294,6 @@ class InvertedIndex:
         term_counter = self.term_frequencies.get(doc_id, {})
         return term_counter.get(tokenized_term[0], 0) if tokenized_term else 0
 
-
     def get_idf(self, term: str) -> float:
         """
         Returns the inverse document frequency of a term across the corpus.
@@ -306,35 +312,32 @@ class InvertedIndex:
         term_doc_count = len(self.index.get(tokenized_term[0], []))
         return math.log((total_doc_count + 1) / (term_doc_count + 1))
 
-
     def get_tf_idf(self, doc_id: int, term: str) -> float:
         tf = self.get_tf(doc_id, term)
         idf = self.get_idf(term)
         return tf * idf
-   
-   
+
     def get_bm25_idf(self, term: str) -> float:
-        
+
         tokenize_term = tokenize_text(term)
         if len(tokenize_term) != 1:
             raise ValueError("Term must tokenize to exactly one token")
-        
+
         total_doc_count = len(self.docmap)
         term_doc_count = len(self.index.get(tokenize_term[0], []))
         return math.log((total_doc_count - term_doc_count + 0.5) / (term_doc_count + 0.5) + 1)
-    
-    
+
     def get_bm25_tf(self, doc_id, term, k1=BM25_K1, b=BM25_B) -> float:
         length_norm = 1 - b + b * (self.doc_lengths.get(doc_id, 0) / self.__get_avg_doc_length())
         tf = self.get_tf(doc_id, term)
         bm25_tf = (tf * (k1 + 1)) / (tf + k1 * length_norm)
         return bm25_tf
-    
+
     def bm25(self, doc_id: int, term: str):
         bm25_idf = self.get_bm25_idf(term)
         bm25_tf = self.get_bm25_tf(doc_id, term)
         return bm25_tf * bm25_idf
-    
+
     def bm25_search(self, query: str, limit: int):
         query_tokens = tokenize_text(query)
         doc_scores = {}
@@ -347,65 +350,3 @@ class InvertedIndex:
                     doc_scores[doc_id] = score 
         sorted_docs = sorted(doc_scores.items(), key=lambda x: x[1], reverse=True)
         return [(doc_id, self.docmap[doc_id], score) for doc_id, score in sorted_docs[:limit]] if sorted_docs else []
-
-
-    def __get_avg_doc_length(self) -> float:
-        if not self.doc_lengths:
-            return 0.0
-        total_length = sum(self.doc_lengths.values())
-        avg_length = total_length / len(self.doc_lengths)
-        return avg_length
- 
-    
-    def build(self) -> None:
-        """
-        Loads movies and builds the index and docmap from scratch.
-        """
-        movies = load_movies()
-
-        for movie in movies:
-            self.docmap[movie["id"]] = movie
-            self.__add_document(movie["id"], f"{movie['title']} {movie['description']}")
-
-
-    def save(self) -> None:
-        """
-        Persists the index, docmap, and term frequencies to disk as pickle files.
-        """
-        os.makedirs(CACHE_DIR, exist_ok=True)
-
-        with open(self.index_path, "wb") as f:
-            pickle.dump(self.index, f)
-
-        with open(self.docmap_path, "wb") as f:
-            pickle.dump(self.docmap, f)
-
-        with open(self.term_frequencies_path, "wb") as f:
-            pickle.dump(self.term_frequencies, f)
-            
-        with open(self.doc_lengths_path, "wb") as f:
-            pickle.dump(self.doc_lengths, f)
-
-
-    def load(self) -> None:
-        """
-        Loads the index, docmap, and term frequencies from cached pickle files.
-
-        Raises:
-            FileNotFoundError: If any of the cache files are missing.
-        """
-        try:
-            with open(self.index_path, "rb") as f:
-                self.index = pickle.load(f)
-
-            with open(self.docmap_path, "rb") as f:
-                self.docmap = pickle.load(f)
-
-            with open(self.term_frequencies_path, "rb") as f:
-                self.term_frequencies = pickle.load(f)
-            
-            with open(self.doc_lengths_path, "rb") as f:
-                self.doc_lengths = pickle.load(f)
-
-        except FileNotFoundError:
-            raise FileNotFoundError("File does not exist")
