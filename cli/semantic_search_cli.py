@@ -21,7 +21,7 @@ def main():
     
     
     # Add subparser for embedding a query
-    embed_query_parser = subparsers.add_parser("embedquery", help="Generate embedding for a query")
+    embed_query_parser = subparsers.add_parser("embed_query", help="Generate embedding for a query")
     embed_query_parser.add_argument("query", type=str, help="Query to generate embedding for")
     
     # Add subparser for searching
@@ -51,7 +51,7 @@ def main():
             embed_text(args.text)
         case "verify_embeddings":
             verify_embedding()
-        case "embedquery":
+        case "embed_query":
             embed_query(args.query)
         case "search":
             result = search_command(args.query, args.limit)\

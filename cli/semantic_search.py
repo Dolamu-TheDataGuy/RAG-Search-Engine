@@ -149,7 +149,7 @@ def embed_query(query:str)-> None:
     print(f"Shape: {query_embedding.shape}")
 
 
-def cosine_similarity(vec1, vec2):
+def cosine_similarity(vec1: np.ndarray, vec2: np.ndarray) -> float:
     dot_product = np.dot(vec1, vec2)
     norm1 = np.linalg.norm(vec1)
     norm2 = np.linalg.norm(vec2)
