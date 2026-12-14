@@ -2,7 +2,7 @@
 
 > A from-scratch search engine that powers the **retrieval** half of Retrieval-Augmented Generation — finding the most relevant passages in a corpus so an LLM can answer with grounded context instead of guessing.
 
-Built in pure Python over a sample **movies** corpus, it implements three retrieval strategies from first principles: **keyword search** (BM25), **semantic search** (sentence embeddings + cosine similarity), and a **hybrid** strategy that fuses the two.
+Built in pure Python over a sample **movies** corpus, it implements three retrieval strategies from first principles: **keyword search** (BM25), **semantic search** (document-level and sentence-chunked embeddings + cosine similarity), and a **hybrid** strategy that fuses the two.
 
 ---
 
@@ -27,7 +27,7 @@ Built in pure Python over a sample **movies** corpus, it implements three retrie
 
 ## Why this project
 
-Most people reach for a library (`rank_bm25`, `faiss`, LangChain) and never see what happens underneath. This repo builds the retrieval layer **by hand** — the inverted index, the TF-IDF and BM25 maths, the embedding and cosine-similarity steps, and the chunking that splits documents into retrievable pieces — so every moving part is visible and tunable. It's an educational, readable reference for *how search actually works* before the LLM ever gets involved.
+Most people reach for a library (`rank_bm25`, `faiss`, LangChain) and never see what happens underneath. This repo builds the retrieval layer **by hand** — the inverted index, the TF-IDF and BM25 maths, document and chunk embeddings, cosine similarity, and sliding-window chunking — so every moving part is visible and tunable. It's an educational, readable reference for *how search actually works* before the LLM ever gets involved.
 
 ---
 
@@ -57,7 +57,7 @@ flowchart LR
 | Strategy | Finds matches by… | Strength | Weakness | Status |
 |---|---|---|---|---|
 | **Keyword (BM25)** | Exact term overlap, ranked statistically | Precise on names, titles, jargon; fast; explainable | Blind to synonyms & meaning ("film" ≠ "movie") | ✅ Built |
-| **Semantic** | Meaning, via vector embeddings | Understands paraphrase & concepts | Can miss exact keywords; needs a model | ✅ Built |
+| **Semantic (doc & chunked)** | Meaning, via dense document and sentence-chunk embeddings | Understands paraphrase, concepts & localized passages | Can miss exact keywords; needs a model | ✅ Built |
 | **Hybrid** | Fusing both scores | Best of both — precision **and** meaning | More moving parts to tune | 🚧 Roadmap |
 
 The two implemented strategies are deliberately complementary — which is exactly why the hybrid layer (combining them) is the natural next step.
@@ -80,20 +80,38 @@ flowchart LR
 
 Every document (`title` + `description`) is normalised, stemmed, and added to an **inverted index** that maps each term to the documents containing it, along with per-document term frequencies and lengths. At query time, BM25 scores each candidate document and returns the top results.
 
-### Semantic pipeline (embeddings)
+### Semantic pipelines (document-level & chunk-level)
+
+Semantic retrieval supports two granularities using the `all-MiniLM-L6-v2` sentence-transformer (384-dimensional vectors):
 
 ```mermaid
 flowchart LR
-    D["Documents"] --> CH["Chunking<br/>fixed-size or sentence-aware"]
-    CH --> EM["Embed with<br/>all-MiniLM-L6-v2"]
-    EM --> VEC["384-dim vectors<br/>(cached .npy)"]
-    Q["Query"] --> QE["Embed query"]
-    QE --> COS["Cosine similarity"]
-    VEC --> COS
-    COS --> R["Ranked results"]
+    subgraph DOC["Document-level (SemanticSearch)"]
+        D["Documents<br/>title + description"] --> DEM["Embed documents<br/>all-MiniLM-L6-v2"]
+        DEM --> DVEC["movie_embeddings.npy<br/>(N_docs × 384)"]
+    end
+
+    subgraph CHK["Chunk-level (ChunkedSemanticSearch)"]
+        D2["Descriptions"] --> CH["Sentence chunking<br/>4 sentences · 1 overlap"]
+        CH --> CEM["Embed chunks<br/>all-MiniLM-L6-v2"]
+        CEM --> CVEC["chunk_embeddings.npy<br/>+ chunk_metadata.json"]
+    end
+
+    Q["Query"] --> QE["Embed query<br/>(384-dim)"]
+    QE --> DCOS["Cosine similarity"]
+    DVEC --> DCOS
+    DCOS --> DR["Ranked movies"]
+
+    QE --> CCOS["Cosine similarity<br/>per chunk"]
+    CVEC --> CCOS
+    CCOS --> AGG["Best chunk score<br/>per movie_idx"]
+    AGG --> CR["Ranked movies<br/>via document_map"]
 ```
 
-Each document is encoded into a 384-dimensional vector with the `all-MiniLM-L6-v2` sentence-transformer. A query is embedded the same way, and results are ranked by **cosine similarity** between the query vector and each document vector. Embeddings are cached to disk so they're computed once.
+- **Document-level (`SemanticSearch`)** — encodes each movie as `"<title>: <description>"` into a single 384-dim vector (`cache/movie_embeddings.npy`), then ranks movies by cosine similarity against the embedded query.
+- **Chunk-level (`ChunkedSemanticSearch`)** — splits each movie's `description` into overlapping 4-sentence windows (`max_chunk_size=4`, `overlap=1`) via `semantic_chunk()`, embeds every chunk into `cache/chunk_embeddings.npy`, and writes parallel metadata to `cache/chunk_metadata.json` (`movie_idx`, `chunk_idx`, `total_chunks`). At query time (`search-chunked`), every chunk is scored against the query vector, each movie takes its **highest-scoring chunk**, and movie details are resolved by ID through `document_map`.
+
+For internal class layouts, attribute schemas, and review notes on chunked search, see [`docs/architecture.md`](./docs/architecture.md) and [`docs/chunked_search_review.md`](./docs/chunked_search_review.md).
 
 ---
 
@@ -103,18 +121,22 @@ Each document is encoded into a 384-dimensional vector with the `all-MiniLM-L6-v
 RAG-Search-Engine/
 ├── cli/
 │   ├── keyword_search_cli.py     # CLI for keyword search (build, search, tf, idf, bm25…)
-│   ├── semantic_search_cli.py    # CLI for semantic search (embed, search, chunk…)
-│   ├── semantic_search.py        # SemanticSearch class: embeddings, cosine, chunking
+│   ├── semantic_search_cli.py    # CLI for semantic search (embed, search, chunk, embed-chunks, search-chunked…)
+│   ├── semantic_search.py        # SemanticSearch & ChunkedSemanticSearch: embeddings, cosine, chunking, chunked search
 │   └── lib/
 │       ├── keyword_search.py     # InvertedIndex: TF, IDF, TF-IDF, BM25
-│       ├── search_utils.py       # Constants + data loaders (movies.json, stopwords)
+│       ├── search_utils.py       # Shared paths (CACHE_DIR), constants & data loaders (movies.json, stopwords)
 │       └── __init__.py
+├── docs/
+│   ├── architecture.md           # Developer notes: class map, data structures, cache inventory
+│   └── chunked_search_review.md  # Detailed review notes & fixes for chunked semantic search
 ├── data/                         # Corpus + stopwords (you provide — see Data setup)
 │   ├── movies.json               #   not committed (.gitignore)
 │   └── stopwords.txt
 ├── cache/                        # Auto-generated index & embeddings (git-ignored)
 ├── .github/workflows/demo.yml    # CI scaffold
 ├── pyproject.toml                # Dependencies (Python ≥ 3.12)
+├── uv.lock                       # Locked dependency versions
 └── README.md
 ```
 
@@ -126,7 +148,7 @@ RAG-Search-Engine/
 
 **Prerequisites:** Python 3.12+.
 
-This project uses [`uv`](https://docs.astral.sh/uv/) (a `uv.lock` is expected), but plain `pip` works too.
+This project uses [`uv`](https://docs.astral.sh/uv/) (a `uv.lock` is included), but plain `pip` works too.
 
 ```bash
 # 1. Clone
@@ -220,19 +242,21 @@ The `search` command does a fast, unranked token match; `bm25search` returns sta
 
 ## Usage — semantic search
 
-Also run from `cli/`. The first search builds and caches embeddings automatically.
+Also run from `cli/`. Both `search` and `search-chunked` build and cache their respective embeddings automatically on first run.
 
 | Command | What it does | Example |
 |---|---|---|
-| `verify` | Confirm the model loads | `python semantic_search_cli.py verify` |
-| `embed_text <text>` | Embed arbitrary text | `python semantic_search_cli.py embed_text "a movie about dreams"` |
-| `verify_embeddings` | Build/load corpus embeddings & report shape | `python semantic_search_cli.py verify_embeddings` |
-| `embedquery <query>` | Embed a query | `python semantic_search_cli.py embedquery "heist thriller"` |
-| `search <query> [--limit N]` | **Semantic ranked search** | `python semantic_search_cli.py search "movie about dreams" --limit 5` |
-| `chunk <text> [--chunk-size N] [--overlap N]` | Fixed-size word chunking | `python semantic_search_cli.py chunk "long text..." --chunk-size 200 --overlap 20` |
-| `semantic_chunk <text> [--max-chunk-size N] [--overlap N]` | Sentence-aware chunking | `python semantic_search_cli.py semantic_chunk "Sentence one. Sentence two." --max-chunk-size 4` |
+| `verify` | Confirm the model loads & show max sequence length | `python semantic_search_cli.py verify` |
+| `embed_text <text>` | Embed arbitrary text & inspect its vector | `python semantic_search_cli.py embed_text "a movie about dreams"` |
+| `verify_embeddings` | Build/load document embeddings & report matrix shape | `python semantic_search_cli.py verify_embeddings` |
+| `embed_query <query>` | Embed a query & inspect its vector | `python semantic_search_cli.py embed_query "heist thriller"` |
+| `search <query> [--limit N]` | **Document-level semantic ranked search** | `python semantic_search_cli.py search "movie about dreams" --limit 5` |
+| `chunk <text> [--chunk-size N] [--overlap N]` | Fixed-size word chunking (defaults: `200`, `20`) | `python semantic_search_cli.py chunk "long text..." --chunk-size 200 --overlap 20` |
+| `semantic-chunk <text> [--max-chunk-size N] [--overlap N]` | Sentence-aware chunking (defaults: `4`, `0`) | `python semantic_search_cli.py semantic-chunk "Sentence one. Sentence two." --max-chunk-size 4 --overlap 1` |
+| `embed-chunks` | Build/load sentence-chunk embeddings & metadata | `python semantic_search_cli.py embed-chunks` |
+| `search-chunked <query> [--limit N]` | **Chunk-level semantic ranked search** | `python semantic_search_cli.py search-chunked "movie about dreams" --limit 5` |
 
-Example output:
+### Document-level search example
 
 ```text
 $ python semantic_search_cli.py search "movie about dreams" --limit 3
@@ -244,7 +268,33 @@ $ python semantic_search_cli.py search "movie about dreams" --limit 3
  A psychologist enters the mind of a comatose serial killer...
 ```
 
-Notice this returns *Inception* for "movie about dreams" **without the word "dream" needing to appear in the query** — that's semantic matching doing what keyword search can't.
+Notice this returns *Inception* for "movie about dreams" **without the exact word "dream" needing to match literally** — that's semantic matching doing what keyword search can't.
+
+### Chunking, chunk embedding & chunked search example
+
+```text
+$ python semantic_search_cli.py semantic-chunk "First sentence. Second sentence. Third sentence. Fourth sentence. Fifth sentence." --max-chunk-size 3 --overlap 1
+Semantically chunking 81 characters
+1. First sentence. Second sentence. Third sentence.
+
+2. Third sentence. Fourth sentence. Fifth sentence.
+
+$ python semantic_search_cli.py embed-chunks
+Generated 23841 chunked embeddings
+
+$ python semantic_search_cli.py search-chunked "heist inside someone's subconscious" --limit 3
+
+1. Inception (score: 0.6840)
+   A thief who steals corporate secrets through dream-sharing technology is given the inverse task of...
+
+2. Paprika (score: 0.6120)
+   When a machine that allows therapists to enter their patients' dreams is stolen, all hell breaks...
+
+3. The Cell (score: 0.5490)
+   A psychologist enters the mind of a comatose serial killer in order to learn where he has hidden...
+```
+
+`search-chunked` matches your query against every 4-sentence chunk across the corpus and ranks each movie by its **highest-scoring chunk**, which helps surface specific scenes or plot points that can get diluted in a whole-document vector.
 
 ---
 
@@ -260,44 +310,58 @@ Notice this returns *Inception* for "movie about dreams" **without the word "dre
 - **`k1` (default 1.5)** — term-frequency saturation: after a few occurrences, more repetitions add little.
 - **`b` (default 0.75)** — length normalisation: prevents long documents from scoring unfairly high.
 
-**Embeddings & cosine similarity** — the sentence-transformer maps text into a 384-dimensional vector where *meaning* becomes geometric closeness. Cosine similarity measures the angle between two vectors (1.0 = identical direction, 0 = unrelated), ranking documents by how close their meaning is to the query.
+**Embeddings & cosine similarity** — the sentence-transformer maps text into a 384-dimensional vector where *meaning* becomes geometric closeness. Cosine similarity measures the angle between two vectors (`1.0` = identical direction, `0.0` = unrelated), ranking documents or chunks by how close their meaning is to the query.
 
-**Chunking** — long documents are split into smaller passages so retrieval returns focused context. Two approaches are implemented: **fixed-size** (N words with overlap) and **semantic/sentence-aware** (splitting on sentence boundaries), the latter keeping ideas intact.
+**Chunking** — long documents are split into smaller passages so retrieval returns focused context and avoids diluting specific details inside a single embedding vector. Two sliding-window strategies are implemented:
+- **Fixed-size word chunking (`chunk`)** — splits on whitespace into chunks of `chunk_size` words, advancing by `chunk_size - overlap` so neighbouring chunks share context.
+- **Semantic / sentence-aware chunking (`semantic-chunk`)** — splits on sentence boundaries (`.`, `!`, `?`) and groups up to `max_chunk_size` sentences per chunk, advancing by `max_chunk_size - overlap`. Validates bounds (`max_chunk_size > 0`, `0 <= overlap < max_chunk_size`), preserves short/single-sentence descriptions without dropping them, and stops cleanly once the end of the text is reached so no redundant overlap-only trailing chunk is emitted.
+
+**Chunk embeddings & chunked search (`ChunkedSemanticSearch`)** — embeds each movie's description as overlapping 4-sentence chunks (`overlap=1`) into a flat matrix `chunk_embeddings` alongside a parallel `chunk_metadata` list (`{"movie_idx", "chunk_idx", "total_chunks"}`) maintaining a strict 1-to-1 row alignment (`chunk_embeddings[i]` ↔ `chunk_metadata[i]`). During `search_chunks()`, cosine similarity is computed for every chunk, aggregated by keeping the **maximum chunk score per movie ID**, and resolved back to the source movie via `document_map[movie_idx]`.
 
 ---
 
 ## Caching
 
-Both engines cache their expensive work so it's computed once:
+All three engines cache their expensive work in the single unified **`cache/`** directory at the repository root (`CACHE_DIR` in `cli/lib/search_utils.py`), creating it automatically if needed so commands work consistently from any working directory:
 
-- **Keyword** → `cache/index.pkl`, `cache/docmap.pkl`, `cache/term_frequencies.pkl`, `cache/doc_lengths.pkl` (via `build`).
-- **Semantic** → `cache/movie_embeddings.npy` (on first search / `verify_embeddings`).
+- **Keyword** → `cache/index.pkl`, `cache/docmap.pkl`, `cache/term_frequencies.pkl`, `cache/doc_lengths.pkl` (built via `keyword_search_cli.py build`).
+- **Semantic (document)** → `cache/movie_embeddings.npy` (auto-built via `search` / `verify_embeddings`; automatically rebuilt if missing or stale when corpus size changes).
+- **Semantic (chunked)** → `cache/chunk_embeddings.npy`, `cache/chunk_metadata.json` (auto-built via `embed-chunks` / `search-chunked` whenever either file is missing).
 
-Delete the relevant cache files to force a rebuild after changing the corpus.
+Delete the relevant cache files to force a full rebuild after editing `data/movies.json`.
 
 ---
 
 ## Configuration
 
-Defaults live in `cli/lib/search_utils.py`:
+Shared defaults live in `cli/lib/search_utils.py`:
 
 | Setting | Default | Meaning |
 |---|---|---|
 | `DEFAULT_SEARCH_LIMIT` | `5` | Results returned when no limit is given |
 | `BM25_K1` | `1.5` | BM25 term-frequency saturation |
 | `BM25_B` | `0.75` | BM25 length normalisation |
+| `CACHE_DIR` | `<repo_root>/cache` | Unified cache directory for keyword, document, and chunk artifacts |
 
-The semantic model (`all-MiniLM-L6-v2`) is set in `SemanticSearch.__init__` in `cli/semantic_search.py`.
+Semantic & chunking defaults live in `cli/semantic_search.py` and `cli/semantic_search_cli.py`:
+
+| Setting | Default | Where |
+|---|---|---|
+| Embedding model | `all-MiniLM-L6-v2` (384-dim) | `SemanticSearch.__init__` / `ChunkedSemanticSearch.__init__` |
+| Corpus chunking window | `max_chunk_size=4`, `overlap=1` (sentences) | `ChunkedSemanticSearch.build_chunk_embeddings` |
+| CLI fixed chunking (`chunk`) | `--chunk-size 200`, `--overlap 20` (words) | `cli/semantic_search_cli.py` |
+| CLI sentence chunking (`semantic-chunk`) | `--max-chunk-size 4`, `--overlap 0` (sentences) | `cli/semantic_search_cli.py` |
+| CLI semantic search (`search`, `search-chunked`) | `--limit 5` | `cli/semantic_search_cli.py` |
 
 ---
 
 ## Roadmap
 
-- **Hybrid search** — fuse BM25 and semantic scores into one ranking. The standard approaches are **Reciprocal Rank Fusion (RRF)** or a weighted score combination (e.g. `α · normalized_bm25 + (1 − α) · cosine`). Both engines already return ranked, scored results, so the fusion layer plugs directly on top.
+- **Hybrid search** — fuse BM25 and semantic/chunked scores into one ranking using **Reciprocal Rank Fusion (RRF)** or weighted score combination (e.g. `α · normalized_bm25 + (1 − α) · cosine`). Both engines already share `CACHE_DIR` and align on movie IDs (`docmap` / `document_map`), so the fusion layer plugs directly on top.
+- **Chunked search performance & hardening** — vectorize cosine similarity in `search_chunks()` with NumPy matrix multiplication, validate `len(chunk_embeddings) == len(chunk_metadata)` on cache load, and standardize CLI subcommand naming (`_` vs `-`).
 - **Generation stage** — close the RAG loop by feeding retrieved passages to an LLM to compose grounded answers.
-- **Unify cache paths** — the keyword engine writes to an absolute `cache/` (repo root) while the semantic engine writes `cache/` relative to the working directory; align these so results land in one place regardless of where commands run.
 - **Tests & CI** — the workflow (`.github/workflows/demo.yml`) is currently a placeholder; wire it to run a real test suite.
-- **Evaluation** — add retrieval metrics (precision@k, recall@k, MRR) to compare the three strategies on the same queries.
+- **Evaluation** — add retrieval metrics (precision@k, recall@k, MRR) to compare keyword, document semantic, chunked semantic, and hybrid retrieval on the same queries.
 
 ---
 
