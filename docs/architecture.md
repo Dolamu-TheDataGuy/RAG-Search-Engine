@@ -11,6 +11,10 @@ Quick refresher for how the search engines, cache files, and CLI commands fit to
   - `SemanticSearch`: embeds each movie as one vector (`"<title>: <description>"`) with `all-MiniLM-L6-v2` and ranks documents by cosine similarity.
   - `ChunkedSemanticSearch(SemanticSearch)`: splits each movie's `description` into overlapping 4-sentence chunks (`overlap=1`) and stores chunk vectors alongside parallel metadata.
   - Wired via `cli/semantic_search_cli.py`.
+- **Hybrid engine** — `cli/hybrid_search.py`
+  - `HybridSearch`: combines `InvertedIndex` (BM25) and `ChunkedSemanticSearch` (dense chunk embeddings) for weighted and RRF hybrid search.
+  - `normalize_scores()`: min-max normalizes score lists to `[0.0, 1.0]` (returns `[1.0, ...]` when all scores are equal, `[]` when empty).
+  - Wired via `cli/hybrid_search_cli.py`.
 - **Shared utilities** — `cli/lib/search_utils.py`
   - `load_movies()`, `load_stopwords()`, BM25 defaults (`DEFAULT_SEARCH_LIMIT`, `BM25_K1`, `BM25_B`), and `CACHE_DIR`.
 
@@ -177,13 +181,311 @@ For comparison, the keyword engine uses four parallel structures (all pickled in
 | `embed_chunks` | `embed_chunks()` | `ChunkedSemanticSearch.load_or_create_chunk_embeddings()` |
 | `search-chunked` | Inline in `semantic_search_cli.py` | `ChunkedSemanticSearch.search_chunks()` |
 
-## 5. Status & Next Improvements
+## 5. Corrections & Fix Log
+
+Chronological log of fixes and code corrections with before/after snippets and under-the-hood explanations.
+
+---
+
+### [2026-12-19 18:51 +01:00] Relative Import Fix in `cli/hybrid_search.py`
+
+#### What went wrong (Before)
+```python
+# Before (cli/hybrid_search.py)
+from .lib.keyword_search import InvertedIndex
+from .semantic_search import ChunkedSemanticSearch
+```
+
+Running `uv run cli/hybrid_search_cli.py normalize 0.5 1.0` (or `python cli/hybrid_search_cli.py ...`) raised:
+```text
+ImportError: attempted relative import with no known parent package
+```
+
+#### Why this happens (Under the Hood)
+When you execute a Python file directly as a script, Python resolves imports using `sys.path` and each module's `__package__` attribute:
+
+1. **Script directory goes on `sys.path`:** Running `cli/hybrid_search_cli.py` adds `cli/` to `sys.path[0]`.
+2. **Sibling modules load as top-level modules:** When `hybrid_search_cli.py` runs `from hybrid_search import normalize_scores`, Python finds `cli/hybrid_search.py` directly on `sys.path` and loads it with:
+   - `__name__ == "hybrid_search"`
+   - `__package__ == ""` *(no parent package)*
+3. **Relative imports require a non-empty `__package__`:** A leading dot (`.` in `from .lib...` or `from .semantic_search...`) tells Python *"start from this module's `__package__` and look inside it."* Because `__package__` is `""`, Python has no parent package to resolve against and immediately raises `ImportError`.
+4. **Why the leading dots existed originally:** Relative imports like `from .keyword_search import ...` assume all library modules live together inside a package directory (such as `cli/lib/`, which has `__init__.py`) and are imported via that package (`from lib.hybrid_search import ...`), which sets `__package__ == "lib"`. In this repo, `keyword_search.py` lives in `cli/lib/` while `semantic_search.py` and `hybrid_search.py` live directly in `cli/`.
+
+#### How it was fixed (After)
+```python
+# After (cli/hybrid_search.py)
+from lib.keyword_search import InvertedIndex
+from semantic_search import ChunkedSemanticSearch
+```
+
+#### Why this works
+- Removing the leading dots switches from **relative** to **absolute** imports rooted at `sys.path` (`cli/`):
+  - `lib.keyword_search` resolves to `cli/lib/keyword_search.py` (via the `lib` package).
+  - `semantic_search` resolves to `cli/semantic_search.py` (sibling module in `cli/`).
+- This matches the exact import pattern already used across `cli/keyword_search_cli.py`, `cli/semantic_search.py`, and `cli/semantic_search_cli.py`.
+
+#### Key Takeaway (Import Rule for This Repo)
+| Target module location | Import statement to use |
+|---|---|
+| Inside `cli/lib/` (e.g., `keyword_search.py`, `search_utils.py`) | `from lib.<module> import ...` |
+| Directly inside `cli/` (e.g., `semantic_search.py`, `hybrid_search.py`) | `from <module> import ...` |
+
+*(If all engine modules are ever moved into `cli/lib/`, relative imports like `from .keyword_search import ...` would work as long as CLI scripts import them through `from lib.<module> import ...`.)*
+
+---
+
+### [2026-12-19 19:54 +01:00] Return Type Hint & Docstring Fix in `ChunkedSemanticSearch.search_chunks` (`cli/semantic_search.py`)
+
+#### What went wrong (Before)
+```python
+# Before (cli/semantic_search.py)
+def search_chunks(self, query: str, limit: int=10) -> list[tuple[dict[str, Any], float]]:
+    """...
+    Returns:
+        List of ``(document, similarity_score)`` tuples sorted in descending
+        order of cosine similarity, truncated to ``limit``.
+    """
+    ...
+    results.append({
+        "id": movie_idx,
+        "title": movie["title"],
+        "document": movie["description"][:100],
+        "score": round(score, 3),
+    })
+    return results
+```
+
+#### Why this happened (Under the Hood)
+1. **Copy-paste drift from parent class:** `SemanticSearch.search()` genuinely returns `list[tuple[dict[str, Any], float]]` (a list of `(movie_dict, cosine_score)` tuples). When `ChunkedSemanticSearch.search_chunks()` was written and documented, its return annotation and `Returns:` docstring were carried over from `SemanticSearch.search()`, even though the method body builds a list of dictionaries instead.
+2. **Why Python didn't catch it at runtime:** Python treats type annotations as metadata (`__annotations__`) and does **not** enforce them during execution. As a result, misleading annotations silently stay valid at runtime until a caller (such as `HybridSearch.weighted_search()`) tries to unpack `(doc, score)` tuples from `search_chunks()` and hits a runtime error or confusion.
+
+#### How it was fixed (After)
+```python
+# After (cli/semantic_search.py)
+def search_chunks(self, query: str, limit: int = 10) -> list[dict[str, Any]]:
+    """Rank chunked documents by cosine similarity to a natural-language query.
+
+    Args:
+        query: Search query string.
+        limit: Maximum number of top-scoring results to return.
+
+    Returns:
+        List of result dicts sorted in descending order of best-chunk cosine
+        similarity, truncated to ``limit``. Each dict contains:
+        ``{"id": int, "title": str, "document": str, "score": float}``,
+        where ``document`` is the first 100 characters of the description
+        and ``score`` is rounded to 3 decimal places.
+    """
+```
+
+#### Why this works & Key Takeaway
+- The type signature (`list[dict[str, Any]]`) and docstring now accurately describe the runtime contract (`{"id", "title", "document", "score"}`), so editors, type checkers, and downstream callers like `HybridSearch.weighted_search()` immediately see how to access `res["id"]` and `res["score"]` without inspecting the function body.
+- **Note for hybrid search callers:** `InvertedIndex.bm25_search()` returns a list of 3-tuples `(doc_id, doc_dict, score)`, whereas `ChunkedSemanticSearch.search_chunks()` returns a list of dicts `{"id", "title", "document", "score"}` — keeping each method's type hint truthful prevents unpacking bugs when fusing both result sets.
+
+---
+
+### [2026-12-19 21:26 +01:00] Sorting Hybrid Results Descending: `sorted()` vs `.sort()` (`cli/hybrid_search.py`)
+
+#### Context & Common Traps (Before)
+In `HybridSearch.weighted_search()`, fused documents live in a dictionary `combined` keyed by `doc_id`, where each value has a `"hybrid_score"`. Two common traps arise when trying to sort it:
+```python
+# Trap 1: AttributeError — dicts have no .sort() method
+combined.sort(key=lambda x: x["hybrid_score"], reverse=True)
+
+# Trap 2: Returns None — list.sort() mutates in place and returns None
+results = list(combined.values())
+return results.sort(key=lambda x: x["hybrid_score"], reverse=True)  # returns None!
+```
+
+#### Why this happens (Under the Hood: `sorted()` vs `.sort()`)
+Python provides two sorting APIs with distinct contracts:
+
+| Feature | `sorted(iterable, ...)` | `my_list.sort(...)` |
+|---|---|---|
+| **Type** | Built-in function | `list` method only |
+| **Accepts** | Any iterable (`dict.values()`, `dict.items()`, tuples, sets, lists) | Only `list` objects |
+| **Mutates original?** | **No** — leaves the original collection untouched | **Yes** — reorders the list in place |
+| **Return value** | A **new sorted `list`** | `None` |
+
+- **Shallow-copy detail (for curiosity):** `sorted(combined.values(), ...)` creates a brand-new `list` in sorted order without modifying `combined` itself, while the dicts inside the new list still reference the same dict objects stored in `combined`.
+- **`reverse=True`** sorts from highest to lowest (descending), and **`key=lambda x: x["hybrid_score"]`** tells Timsort which value to compare for each dict.
+
+#### How it was implemented (After)
+```python
+# After (cli/hybrid_search.py — HybridSearch.weighted_search)
+sorted_results = sorted(
+    combined.values(),
+    key=lambda x: x["hybrid_score"],
+    reverse=True,
+)
+return sorted_results[:limit]
+```
+
+*(Equivalent in-place alternative using `.sort()`:)*
+```python
+results = list(combined.values())
+results.sort(key=lambda x: x["hybrid_score"], reverse=True)
+return results[:limit]
+```
+
+#### Key Takeaway
+- Reach for **`sorted()`** when sorting non-list iterables (like `dict.values()` / `dict.items()`) or whenever you want a new sorted list without mutating the original.
+- Reach for **`.sort()`** only when you already have a `list`, want to sort it in place to avoid allocating a second list, and remember never to assign/return its `None` return value.
+
+---
+
+### [2026-12-20 15:38 +01:00] `argparse` Optional Flags & `nargs="?"` (`cli/hybrid_search_cli.py`)
+
+#### What went wrong (Before)
+```python
+# Before (cli/hybrid_search_cli.py)
+weighted_search_parser.add_argument("alpha", type=float, default=0.5, help="Weight for semantic search")
+weighted_search_parser.add_argument("--limit", type=int, nargs="?", default=5, help="Maximum number of results to return")
+```
+
+Two subtle `argparse` pitfalls existed here:
+1. **Positional `"alpha"` ignored `default=0.5`:** Without a `--` prefix (or `nargs="?"`), `"alpha"` is a mandatory positional argument, so omitting it or passing `--alpha 0.5` failed.
+2. **`--limit` with `nargs="?"` silently allowed `None`:** Running `weighted-search "love" --limit` (with no number) did not raise a CLI error — it set `args.limit = None`, which then crashed inside `weighted_search()` at `limit * 500` with `TypeError: unsupported operand type(s) for *: 'NoneType' and 'int'`.
+
+#### Why this happens (Under the Hood: How `nargs` Works)
+`nargs` stands for **"number of arguments"** (how many values an argument consumes), and behaves differently on positional args vs `--` flags:
+
+| `nargs` value | Values consumed | Positional (`"query"`) | Optional flag (`"--limit"`) |
+|---|---|---|---|
+| *(omitted)* | **Exactly 1** | Required (must pass 1 value) | Flag is optional (`default` if omitted); **if passed**, 1 value is required (`--limit 5`) |
+| `nargs="?"` | **0 or 1** | Makes the positional optional (`default` if omitted) | Flag is optional (`default` if omitted); if passed with **no value**, assigns `const` (which defaults to `None`) |
+| `nargs="*"` | **0 or more** (`list`) | Accepts 0+ values (e.g., `scores` in `normalize`) | Accepts 0+ values after the flag |
+| `nargs="+"` | **1 or more** (`list`) | Requires at least 1 value | If passed, requires at least 1 value |
+| `nargs=N` | **Exactly `N`** (`list`) | Requires exactly `N` values | If passed, requires exactly `N` values |
+
+- The `--` prefix **already** makes a flag optional — adding `nargs="?"` to `--limit` does *not* mean "the flag is optional"; it means "the **value after** `--limit` is optional." Unless you explicitly set `const=<value>`, `argparse` falls back to `const=None`.
+
+#### Recommended Pattern (After)
+```python
+# After (cli/hybrid_search_cli.py)
+weighted_search_parser.add_argument(
+    "--alpha",
+    type=float,
+    default=0.5,
+    help="Weight for BM25 keyword search (0.0 to 1.0)",
+)
+weighted_search_parser.add_argument(
+    "--limit",
+    type=int,
+    default=5,
+    help="Maximum number of results to return",
+)
+```
+
+#### Why this works & Key Takeaway
+- Omitting `nargs` on `--alpha` and `--limit` gives the exact behavior expected for value flags:
+  - Flag omitted → uses `default` (`0.5` / `5`).
+  - Flag provided with value (`--limit 10`) → parses as `10`.
+  - Flag provided without value (`--limit`) → `argparse` rejects it immediately with `error: argument --limit: expected one argument` instead of crashing downstream with `NoneType`.
+- Reserve `nargs="?"` for **optional positional arguments** (like `k1`/`b` in `cli/keyword_search_cli.py`), or for flags where you explicitly pair it with `const=...`.
+
+---
+
+### [2026-12-20 15:40 +01:00] `weighted_search` Type, Consistency & Hygiene Fixes (`cli/hybrid_search.py` & `cli/hybrid_search_cli.py`)
+
+#### What went wrong (Before)
+```python
+# Before (cli/hybrid_search.py)
+def _bm25_search(self, query: str, limit: int) -> list[dict]:
+    ...
+
+def weighted_search(self, query: str, alpha: float, limit: int = 5) -> list[dict]:
+    BM25_results = self._bm25_search(query, limit*500)
+    ...
+    for item in semantic_results:
+        semantic_scores.append(item["score"])  # np.float32 leaks into normalized & hybrid scores
+    ...
+    # BM25-only branch stored full description while semantic branch stored [:100]:
+    combined[doc_id] = {
+        "title": result[1]["title"],
+        "document": result[1]["description"],
+        ...
+    }
+    for id, content in combined.items():       # shadows Python's built-in id()
+        content["id"] = id
+        ...
+```
+```python
+# Before (cli/hybrid_search_cli.py)
+weighted_search_parser.add_argument("--limit", type=int, nargs="?", default=5, help="Maximum number of results to return")
+```
+
+#### Why this matters (Under the Hood)
+1. **Truthful type hint on `_bm25_search`:** `InvertedIndex.bm25_search()` returns `(doc_id, movie_dict, score)` 3-tuples, not dicts. Annotating `list[tuple[int, dict, float]]` keeps the signature aligned with runtime behavior.
+2. **Casting `float(item["score"])`:** `search_chunks()` produces `np.float32` scalars from NumPy cosine similarity. Left uncast, `normalized_semantic_scores` and `hybrid_score` stay NumPy scalar types (`np.float32`/`np.float64`), which print as `np.float32(...)` and fail `json.dumps()` if serialized later.
+3. **Uniform `"document"` truncation (`[:100]`):** `search_chunks()` already slices descriptions to 100 characters, whereas `InvertedIndex.docmap` stores the full description. Truncating both branches to `[:100]` guarantees a uniform return shape regardless of which engine surfaced the document.
+4. **Avoiding shadowing built-in `id` & PEP 8 naming:** Rebinding `id` as a loop variable hides Python's built-in `id()` inside that scope; renaming to `doc_id` and lowercasing `bm25_results` / `bm25_scores` / `normalized_bm25_scores` follows PEP 8.
+5. **Removing `nargs="?"` from `--limit`:** Prevents `--limit` with no value from silently binding `args.limit = None` (see `[2026-12-20 15:38 +01:00]` above).
+
+#### How it was fixed (After)
+```python
+# After (cli/hybrid_search.py)
+def _bm25_search(self, query: str, limit: int) -> list[tuple[int, dict, float]]:
+    self.idx.load()
+    return self.idx.bm25_search(query, limit)
+
+def weighted_search(self, query: str, alpha: float, limit: int = 5) -> list[dict]:
+    bm25_results = self._bm25_search(query, limit * 500)
+    semantic_results = self.semantic_search.search_chunks(query, limit * 500)
+
+    bm25_scores = [score for _, _, score in bm25_results]
+    semantic_scores = [float(item["score"]) for item in semantic_results]
+    normalized_bm25_scores = normalize_scores(bm25_scores)
+    normalized_semantic_scores = normalize_scores(semantic_scores)
+    ...
+    # BM25-only branch matches semantic branch truncation:
+    "document": result[1]["description"][:100],
+    ...
+    for doc_id, content in combined.items():
+        content["id"] = doc_id
+        content["hybrid_score"] = hybrid_score(content["bm25_score"], content["semantic_score"], alpha)
+```
+```python
+# After (cli/hybrid_search_cli.py)
+weighted_search_parser.add_argument("--limit", type=int, default=5, help="Maximum number of results to return")
+```
+
+#### Key Takeaway
+- Convert NumPy scalars at boundaries (`float(...)`) so downstream dicts stay plain Python types.
+- Keep merged records from heterogeneous search engines (BM25 tuples vs semantic dicts) normalized to the exact same field shapes before returning.
+
+---
+
+### [2026-12-20 15:45 +01:00] Removed Redundant `[:100]` Truncation in `cli/hybrid_search_cli.py`
+
+#### What went wrong (Before)
+```python
+# Before (cli/hybrid_search_cli.py)
+print(f"{i}. {res['title']}\n Hybrid Score: {res['hybrid_score']:.3f}\n BM25: {res['bm25_score']:.3f} Semantic: {res['semantic_score']:.3f}\n {res['document'][:100]}...")
+```
+
+#### Why this was redundant (Under the Hood)
+- Both branches inside `HybridSearch.weighted_search()` (`cli/hybrid_search.py`) already return `"document"` truncated to 100 characters (the semantic branch inherits `movie["description"][:100]` from `ChunkedSemanticSearch.search_chunks()`, and the BM25-only branch slices `result[1]["description"][:100]`).
+- Slicing `[:100]` a second time in the CLI was a no-op and split the truncation responsibility across two layers (unlike `cli/semantic_search_cli.py`, which prints `{content['document']}...` directly).
+
+#### How it was fixed (After)
+```python
+# After (cli/hybrid_search_cli.py)
+print(f"{i}. {res['title']}\n Hybrid Score: {res['hybrid_score']:.3f}\n BM25: {res['bm25_score']:.3f} Semantic: {res['semantic_score']:.3f}\n {res['document']}...")
+```
+
+#### Key Takeaway
+- Truncate in **one** layer, not two: either keep previews truncated in the search layer and print `{res['document']}...` in the CLI, or return full descriptions from the search layer and slice only at display time (useful later if an LLM RAG prompt needs the full description).
+
+## 6. Status & Next Improvements
 
 - **Recently completed** (see [`docs/chunked_search_review.md`](./chunked_search_review.md) for full before/after notes):
   - Implemented `ChunkedSemanticSearch.search_chunks()` and the `search-chunked` CLI command.
   - Fixed 1-based movie lookup (`document_map[movie_idx]`), unified all cache paths on `CACHE_DIR`, fixed stale-cache rebuild in `load_or_create_embeddings`, and hardened `semantic_chunk()` edge cases.
+  - Implemented `normalize_scores()`, `hybrid_score()`, `HybridSearch.weighted_search()`, and the `normalize` / `weighted-search` CLI commands in `cli/hybrid_search.py` and `cli/hybrid_search_cli.py`, with clean `argparse` flags, pure Python float scores, consistent 100-char document snippets, and accurate type hints.
+  - Corrected `ChunkedSemanticSearch.search_chunks()` return type hint (`list[dict[str, Any]]`) and docstring to match its actual dict output.
 - **Optional next improvements:**
   1. Vectorize cosine similarity in `search_chunks()` using NumPy matrix multiplication for faster queries over large chunk sets.
-  2. Update `search_chunks()` return type hint/docstring (`list[dict[str, Any]]`) and round score to 4 decimals (`round(float(score), 4)`).
+  2. Round `search_chunks()` score to 4 decimals (`round(float(score), 4)`) to match CLI display precision.
   3. Validate `len(chunk_embeddings) == len(chunk_metadata)` when loading cached chunk files.
-  4. Move toward **hybrid search** (fusing BM25 and semantic/chunked scores).
+  4. Implement `HybridSearch.rrf_search()` and wire `rrf-search` in `cli/hybrid_search_cli.py`.
