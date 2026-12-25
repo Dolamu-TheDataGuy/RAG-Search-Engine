@@ -9,14 +9,25 @@ Quick refresher for how the search engines, cache files, and CLI commands fit to
   - Wired via `cli/keyword_search_cli.py`.
 - **Semantic engine** — `cli/semantic_search.py`
   - `SemanticSearch`: embeds each movie as one vector (`"<title>: <description>"`) with `all-MiniLM-L6-v2` and ranks documents by cosine similarity.
-  - `ChunkedSemanticSearch(SemanticSearch)`: splits each movie's `description` into overlapping 4-sentence chunks (`overlap=1`) and stores chunk vectors alongside parallel metadata.
+  - `ChunkedSemanticSearch(SemanticSearch)`: inherits `all-MiniLM-L6-v2` (`model_name="all-MiniLM-L6-v2"`), splits each movie's `description` into overlapping 4-sentence chunks (`overlap=1`), and stores chunk vectors alongside parallel metadata.
   - Wired via `cli/semantic_search_cli.py`.
 - **Hybrid engine** — `cli/hybrid_search.py`
-  - `HybridSearch`: combines `InvertedIndex` (BM25) and `ChunkedSemanticSearch` (dense chunk embeddings) for weighted and RRF hybrid search.
+  - `HybridSearch`: combines `InvertedIndex` (BM25) and `ChunkedSemanticSearch` (dense chunk embeddings using `all-MiniLM-L6-v2`) for weighted and RRF hybrid search.
   - `normalize_scores()`: min-max normalizes score lists to `[0.0, 1.0]` (returns `[1.0, ...]` when all scores are equal, `[]` when empty).
   - Wired via `cli/hybrid_search_cli.py`.
 - **Shared utilities** — `cli/lib/search_utils.py`
   - `load_movies()`, `load_stopwords()`, BM25 defaults (`DEFAULT_SEARCH_LIMIT`, `BM25_K1`, `BM25_B`), and `CACHE_DIR`.
+
+### Text Embedding Model Summary
+
+| Engine / Class | Model | Library | Vector Dimensions | Where Configured |
+|---|---|---|---|---|
+| `SemanticSearch` | `all-MiniLM-L6-v2` | `sentence-transformers` (`SentenceTransformer`) | `384` | `cli/semantic_search.py` (`__init__(self, model="all-MiniLM-L6-v2")`) |
+| `ChunkedSemanticSearch` | `all-MiniLM-L6-v2` | `sentence-transformers` (`SentenceTransformer`) | `384` | `cli/semantic_search.py` (`__init__(self, model_name="all-MiniLM-L6-v2")`) |
+| `HybridSearch` (semantic leg) | `all-MiniLM-L6-v2` | Inherited via `ChunkedSemanticSearch()` | `384` | `cli/hybrid_search.py` (uses default `ChunkedSemanticSearch()`) |
+
+- Neither `cli/semantic_search_cli.py` nor `cli/hybrid_search_cli.py` overrides the default model.
+- Check loaded model details and max sequence length anytime with `python cli/semantic_search_cli.py verify`.
 
 ## 2. Attributes, Data Structures & Examples
 
@@ -477,15 +488,103 @@ print(f"{i}. {res['title']}\n Hybrid Score: {res['hybrid_score']:.3f}\n BM25: {r
 #### Key Takeaway
 - Truncate in **one** layer, not two: either keep previews truncated in the search layer and print `{res['document']}...` in the CLI, or return full descriptions from the search layer and slice only at display time (useful later if an LLM RAG prompt needs the full description).
 
+---
+
+### [2026-12-21 09:08 +01:00] RRF Hybrid Search Bug Fixes & Schema Consistency (`cli/hybrid_search.py` & `cli/hybrid_search_cli.py`)
+
+#### What went wrong (Before)
+```python
+# Before (cli/hybrid_search.py)
+def rrf_search(self, query: str, k: int, limit: int = 10) -> list[dict]:
+    ...
+    for rank, (doc_id, doc, bm25_score) in enumerate(bm25_results, start=1):
+        combined[doc_id] = {
+            "title": doc["title"],
+            "document": doc["description"][:100],
+            "bm25_rank": rank,
+            "semantic_rank": 0.0,       # float sentinel, inconsistent with 0 below
+            "rrf_score": rrf_score(rank, k),
+        }
+    for rank, result in enumerate(semantic_results, start=1):
+        ...
+        combined[doc_id] = {
+            "title": result['title'],
+            "document": result['document'][:100],  # redundant [:100]
+            "bm25_rank": 0,             # int sentinel (looks higher than rank 1!)
+            "semantic_rank": rank,
+            "rrf_score": rrf_score(rank, k),
+        }
+```
+```python
+# Before (cli/hybrid_search_cli.py)
+for i, res in enumerate(results, start=1):
+                print(f"{i}. {res['title']}\n RRF Score: {res['rrf_score']:.3f}\n BM25 Rank: {res['bm25_score']:.3f} Semantic: {res['semantic_score']:.3f}\n {res['document']}...")
+```
+
+#### Why this happened (Under the Hood)
+1. **CLI `KeyError` & float formatting on ranks:** `rrf_search()` outputs `"bm25_rank"` and `"semantic_rank"` (integers or `None`), not `"bm25_score"` / `"semantic_score"`. Accessing the wrong keys crashed immediately, and formatting ranks with `:.3f` turned integer ranks into floats (or raised `TypeError` on `None`).
+2. **Zero-score BM25 documents hijacking RRF ranks:** `InvertedIndex.bm25_search()` iterates over all 5,000 documents in `self.docmap`, assigning `0.0` to documents with zero keyword matches. With `limit * 500` (`5000` when `limit=10`), *every* movie is returned. If a query only matched 2 movies in BM25, movie `id=1` (with `bm25_score == 0.0`) still received **rank 3** and a huge bogus RRF boost `1 / (60 + 3) = 0.0159` — outranking a genuine semantic rank #4 match (`1 / 64 = 0.0156`) despite having zero keyword overlap.
+3. **Ambiguous missing-rank sentinels (`0.0` vs `0`) & missing `"id"`:** Using `0.0` in one branch and `0` in the other mixes types and makes absent documents look like rank 0 (better than rank 1). `None` unambiguously represents "not ranked by this engine." Adding `"id": doc_id` aligns `rrf_search()`'s return schema with `weighted_search()`.
+4. **Missing default `k=60` & redundant `[:100]`:** Giving `rrf_search()` a default `k: int = 60` matches `rrf_score()` and `--k`, and `result["document"]` from `search_chunks()` is already truncated to 100 chars.
+
+#### How it was fixed (After)
+```python
+# After (cli/hybrid_search.py)
+def rrf_search(self, query: str, k: int = 60, limit: int = 10) -> list[dict]:
+    bm25_results = self._bm25_search(query, limit * 500)
+    semantic_results = self.semantic_search.search_chunks(query, limit * 500)
+
+    combined = {}
+
+    for rank, (doc_id, doc, bm25_score) in enumerate(bm25_results, start=1):
+        if bm25_score <= 0:
+            break
+        combined[doc_id] = {
+            "id": doc_id,
+            "title": doc["title"],
+            "document": doc["description"][:100],
+            "bm25_rank": rank,
+            "semantic_rank": None,
+            "rrf_score": rrf_score(rank, k),
+        }
+
+    for rank, result in enumerate(semantic_results, start=1):
+        doc_id = result["id"]
+        if doc_id in combined:
+            combined[doc_id]["semantic_rank"] = rank
+            combined[doc_id]["rrf_score"] += rrf_score(rank, k)
+        else:
+            combined[doc_id] = {
+                "id": doc_id,
+                "title": result["title"],
+                "document": result["document"],
+                "bm25_rank": None,
+                "semantic_rank": rank,
+                "rrf_score": rrf_score(rank, k),
+            }
+
+    sorted_results = sorted(combined.values(), key=lambda x: x["rrf_score"], reverse=True)
+    return sorted_results[:limit]
+```
+```python
+# After (cli/hybrid_search_cli.py)
+for i, res in enumerate(results, start=1):
+    print(f"{i}. {res['title']}\n RRF Score: {res['rrf_score']:.3f}\n BM25 Rank: {res['bm25_rank']}, Semantic Rank: {res['semantic_rank']}\n {res['document']}...")
+```
+
+#### Why this works & Key Takeaway
+- Because `bm25_results` is sorted descending, `if bm25_score <= 0: break` cleanly drops all non-matching documents in O(1) once real matches end, so RRF only awards BM25 rank credit to genuine keyword matches.
+- Use `None` (never `0` or `0.0`) as the sentinel for missing ranks, and keep returned dict schemas (`"id"`, `"title"`, `"document"`, scores/ranks) consistent across `weighted_search()` and `rrf_search()`.
+
 ## 6. Status & Next Improvements
 
 - **Recently completed** (see [`docs/chunked_search_review.md`](./chunked_search_review.md) for full before/after notes):
   - Implemented `ChunkedSemanticSearch.search_chunks()` and the `search-chunked` CLI command.
   - Fixed 1-based movie lookup (`document_map[movie_idx]`), unified all cache paths on `CACHE_DIR`, fixed stale-cache rebuild in `load_or_create_embeddings`, and hardened `semantic_chunk()` edge cases.
-  - Implemented `normalize_scores()`, `hybrid_score()`, `HybridSearch.weighted_search()`, and the `normalize` / `weighted-search` CLI commands in `cli/hybrid_search.py` and `cli/hybrid_search_cli.py`, with clean `argparse` flags, pure Python float scores, consistent 100-char document snippets, and accurate type hints.
+  - Implemented `normalize_scores()`, `hybrid_score()`, `rrf_score()`, `HybridSearch.weighted_search()`, `HybridSearch.rrf_search()`, and the `normalize` / `weighted-search` / `rrf-search` CLI commands in `cli/hybrid_search.py` and `cli/hybrid_search_cli.py`, with clean `argparse` flags, pure Python float scores, zero-score BM25 filtering for RRF, consistent 100-char document snippets, and accurate type hints.
   - Corrected `ChunkedSemanticSearch.search_chunks()` return type hint (`list[dict[str, Any]]`) and docstring to match its actual dict output.
 - **Optional next improvements:**
   1. Vectorize cosine similarity in `search_chunks()` using NumPy matrix multiplication for faster queries over large chunk sets.
   2. Round `search_chunks()` score to 4 decimals (`round(float(score), 4)`) to match CLI display precision.
   3. Validate `len(chunk_embeddings) == len(chunk_metadata)` when loading cached chunk files.
-  4. Implement `HybridSearch.rrf_search()` and wire `rrf-search` in `cli/hybrid_search_cli.py`.
+  4. Filter zero-score documents inside `InvertedIndex.bm25_search()` itself (so all callers skip non-matches automatically) and move toward reranking / LLM RAG augmentation.

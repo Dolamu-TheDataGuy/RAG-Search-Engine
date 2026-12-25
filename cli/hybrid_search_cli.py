@@ -1,5 +1,5 @@
 import argparse
-from hybrid_search import HybridSearch, normalize_scores
+from hybrid_search import HybridSearch, normalize_scores, enhance_query
 from lib.search_utils import load_movies
 
 def main() -> None:
@@ -14,8 +14,12 @@ def main() -> None:
     weighted_search_parser.add_argument("--alpha", type=float, default=0.5, help="BM25 keyword search weight (between 0 and 1)")
     weighted_search_parser.add_argument("--limit", type=int, default=5, help="Maximum number of results to return")
     
+    rrf_search_parser = subparsers.add_parser("rrf-search", help='Perform RRF hybrid search')
+    rrf_search_parser.add_argument("query", type=str, help="Search query")
+    rrf_search_parser.add_argument("--k", type=int, default=60, help="parameter that controls the influence of the rank in the RRF score")
+    rrf_search_parser.add_argument("--limit", type=int, default=10, help="Maximum number of results to return")
+    rrf_search_parser.add_argument("--enhance", type=str, choices=["spell", "rewrite", "expand"], help="Query enhancement method")    
     
-
     args = parser.parse_args()
 
     match args.command:
@@ -29,7 +33,22 @@ def main() -> None:
             results = hybrid_search.weighted_search(args.query, args.alpha, args.limit)
             for i, res in enumerate(results, start=1):
                 print(f"{i}. {res['title']}\n Hybrid Score: {res['hybrid_score']:.3f}\n BM25: {res['bm25_score']:.3f} Semantic: {res['semantic_score']:.3f}\n {res['document']}...")
-
+        case "rrf-search":
+            movies = load_movies()
+            hybrid_search = HybridSearch(documents=movies)
+            query = args.query
+            if args.enhance:
+                enhanced_query = enhance_query(args.query, args.enhance)
+                if enhanced_query:
+                    query = enhanced_query
+                    print(f"Enhanced query ({args.enhance}):  '{args.query}' -> '{enhanced_query}")
+                else:
+                    print(f"Query enhancement ({args.enhance}) failed. Using original query: '{args.query}'")
+            results = hybrid_search.rrf_search(query, args.k, args.limit)
+            for i, res in enumerate(results, start=1):
+                print(f"{i}. {res['title']}\n RRF Score: {res['rrf_score']:.3f}\n BM25 Rank: {res['bm25_rank']}, Semantic Rank: {res['semantic_rank']}\n {res['document']}...")
+            
+            
         case _:
             parser.print_help()
         
