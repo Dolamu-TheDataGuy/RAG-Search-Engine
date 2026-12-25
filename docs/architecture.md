@@ -11,12 +11,15 @@ Quick refresher for how the search engines, cache files, and CLI commands fit to
   - `SemanticSearch`: embeds each movie as one vector (`"<title>: <description>"`) with `all-MiniLM-L6-v2` and ranks documents by cosine similarity.
   - `ChunkedSemanticSearch(SemanticSearch)`: inherits `all-MiniLM-L6-v2` (`model_name="all-MiniLM-L6-v2"`), splits each movie's `description` into overlapping 4-sentence chunks (`overlap=1`), and stores chunk vectors alongside parallel metadata.
   - Wired via `cli/semantic_search_cli.py`.
-- **Hybrid engine** — `cli/hybrid_search.py`
-  - `HybridSearch`: combines `InvertedIndex` (BM25) and `ChunkedSemanticSearch` (dense chunk embeddings using `all-MiniLM-L6-v2`) for weighted and RRF hybrid search.
-  - `normalize_scores()`: min-max normalizes score lists to `[0.0, 1.0]` (returns `[1.0, ...]` when all scores are equal, `[]` when empty).
+- **Hybrid engine & query enhancement** — `cli/hybrid_search.py`
+  - `HybridSearch`: combines `InvertedIndex` (BM25) and `ChunkedSemanticSearch` (dense chunk embeddings using `all-MiniLM-L6-v2`) for weighted (`weighted_search`) and Reciprocal Rank Fusion (`rrf_search`) hybrid search.
+  - Fusion helpers: `normalize_scores()` (min-max normalization to `[0.0, 1.0]`), `hybrid_score()` (`alpha * bm25 + (1 - alpha) * semantic`), and `rrf_score()` (`1 / (k + rank)`).
+  - LLM query enhancement: `enhance_query(query, method)` supporting `"spell"`, `"rewrite"`, and `"expand"` via OpenRouter (`openrouter/free`) using the OpenAI Python SDK.
   - Wired via `cli/hybrid_search_cli.py`.
+- **LLM smoke test** — `cli/test_llm.py`
+  - Standalone script that loads `OPENROUTER_API_KEY` from `.env`, sends a test chat completion request to OpenRouter (`openrouter/free`), and prints the response plus prompt/completion token usage.
 - **Shared utilities** — `cli/lib/search_utils.py`
-  - `load_movies()`, `load_stopwords()`, BM25 defaults (`DEFAULT_SEARCH_LIMIT`, `BM25_K1`, `BM25_B`), and `CACHE_DIR`.
+  - `load_movies()`, `load_stopwords()`, BM25 defaults (`DEFAULT_SEARCH_LIMIT`, `BM25_K1`, `BM25_B`), `PROJECT_ROOT`, and `CACHE_DIR`.
 
 ### Text Embedding Model Summary
 
@@ -28,6 +31,13 @@ Quick refresher for how the search engines, cache files, and CLI commands fit to
 
 - Neither `cli/semantic_search_cli.py` nor `cli/hybrid_search_cli.py` overrides the default model.
 - Check loaded model details and max sequence length anytime with `python cli/semantic_search_cli.py verify`.
+
+### LLM Integration Summary
+
+| Component | Provider / Base URL | Model | Auth Env Var | Supported Modes |
+|---|---|---|---|---|
+| `enhance_query()` (`cli/hybrid_search.py`) | OpenRouter (`https://openrouter.ai/api/v1`) via `openai.OpenAI` | `openrouter/free` | `OPENROUTER_API_KEY` (via `python-dotenv`) | `"spell"`, `"rewrite"`, `"expand"` |
+| `cli/test_llm.py` | OpenRouter (`https://openrouter.ai/api/v1`) via `openai.OpenAI` | `openrouter/free` | `OPENROUTER_API_KEY` (via `python-dotenv`) | Standalone connectivity & token-usage test |
 
 ## 2. Attributes, Data Structures & Examples
 
@@ -172,25 +182,140 @@ For comparison, the keyword engine uses four parallel structures (all pickled in
   {1: 312, 2: 485}
   ```
 
+---
+
+### `HybridSearch` (`cli/hybrid_search.py`)
+
+Composes both engines inside one search coordinator:
+
+- **`self.documents`** (`list[dict]`) — movie records passed at initialization.
+- **`self.semantic_search`** (`ChunkedSemanticSearch`) — initialized with default `all-MiniLM-L6-v2` and immediately loads or builds `chunk_embeddings.npy` + `chunk_metadata.json`.
+- **`self.idx`** (`InvertedIndex`) — automatically calls `self.idx.build()` and `self.idx.save()` if `cache/index.pkl` does not exist yet; `_bm25_search()` reloads from disk before running `bm25_search()`.
+
+#### Return Schemas
+
+- **`weighted_search(query, alpha, limit=5)`** → `list[dict]`:
+  Fetches `limit * 500` candidates from both BM25 and `search_chunks()`, min-max normalizes both score lists via `normalize_scores()`, merges by `doc_id`, scores with `hybrid_score(bm25, semantic, alpha)`, and returns top `limit` descending:
+  ```python
+  {
+      "id": 1,
+      "title": "Inception",
+      "document": "A thief who steals corporate secrets...",  # truncated to 100 chars
+      "bm25_score": 1.0,                                      # normalized [0.0, 1.0]
+      "semantic_score": 0.884,                                # normalized [0.0, 1.0]
+      "hybrid_score": 0.942,                                  # alpha*bm25 + (1-alpha)*semantic
+  }
+  ```
+
+- **`rrf_search(query, k=60, limit=10)`** → `list[dict]`:
+  Fetches `limit * 500` candidates from both engines, skips BM25 documents with `bm25_score <= 0`, sums `rrf_score(rank, k)` across whichever engines ranked each `doc_id`, and returns top `limit` descending:
+  ```python
+  {
+      "id": 1,
+      "title": "Inception",
+      "document": "A thief who steals corporate secrets...",  # truncated to 100 chars
+      "bm25_rank": 1,       # 1-based int, or None if absent from BM25 matches
+      "semantic_rank": 2,   # 1-based int, or None if absent from semantic results
+      "rrf_score": 0.0325,  # sum of 1 / (k + rank)
+  }
+  ```
+
+---
+
+### Complete Method & Function Reference
+
+#### `cli/lib/search_utils.py`
+| Symbol | Signature | Description |
+|---|---|---|
+| `load_stopwords` | `() -> list[str]` | Loads and deduplicates stopwords from `data/stopwords.txt`. |
+| `load_movies` | `() -> list[dict]` | Loads the `movies` array from `data/movies.json`. |
+
+#### `cli/lib/keyword_search.py`
+| Class / Scope | Symbol | Signature | Description |
+|---|---|---|---|
+| Module | `preprocess_text` | `(text: str) -> str` | Lowercases text and strips ASCII punctuation. |
+| Module | `tokenize_text` | `(text: str) -> list[str]` | Runs preprocess → split → remove stopwords → `PorterStemmer`. |
+| Module | `has_matching_tokens` | `(query_tokens: list[str], title_tokens: list[str]) -> bool` | Substring token match check between two token lists. |
+| Module | `build_command` | `() -> None` | Builds and saves the inverted index to `CACHE_DIR`. |
+| Module | `search_command` | `(query: str, limit: int = DEFAULT_SEARCH_LIMIT) -> list[dict]` | Unranked inverted-index token lookup returning up to `limit` movie dicts. |
+| Module | `tf_command` / `idf_command` / `tf_idf_command` | `(doc_id, term)` / `(term)` | CLI wrappers loading `InvertedIndex` and computing TF, IDF, or TF-IDF. |
+| Module | `bm25_idf_command` / `bm25_tf_command` | `(term)` / `(doc_id, term)` | CLI wrappers computing BM25 IDF and BM25 TF components. |
+| Module | `bm25_search_command` | `(query, limit=DEFAULT_SEARCH_LIMIT)` | CLI wrapper running full BM25 ranked search. |
+| `InvertedIndex` | `build` / `save` / `load` | `() -> None` | Builds from `movies.json` and pickles/loads `index`, `docmap`, `term_frequencies`, `doc_lengths`. |
+| `InvertedIndex` | `get_documents` | `(term: str) -> list[int]` | Returns sorted doc IDs containing the first tokenized term. |
+| `InvertedIndex` | `get_tf` / `get_idf` / `get_tf_idf` | `(doc_id, term)` / `(term)` | Classic TF, smoothed IDF, and TF-IDF scoring (requires single-token term). |
+| `InvertedIndex` | `get_bm25_idf` / `get_bm25_tf` / `bm25` | `(term)` / `(doc_id, term, k1=1.5, b=0.75)` | Okapi BM25 IDF, length-normalized saturated TF, and combined single-term BM25 score. |
+| `InvertedIndex` | `bm25_search` | `(query: str, limit: int)` | Scores corpus documents across all query tokens and returns top `limit` `(doc_id, movie_dict, score)` tuples. |
+
+#### `cli/semantic_search.py`
+| Class / Scope | Symbol | Signature | Description |
+|---|---|---|---|
+| `SemanticSearch` | `generate_embedding` | `(text: str) -> np.ndarray` | Encodes a non-empty string to a 384-dim vector (`ValueError` on empty/whitespace). |
+| `SemanticSearch` | `build_embeddings` | `(documents: list[dict]) -> np.ndarray` | Encodes `"<title>: <description>"` for all movies and saves `cache/movie_embeddings.npy`. |
+| `SemanticSearch` | `load_or_create_embeddings` | `(documents: list[dict]) -> np.ndarray` | Loads cached embeddings if row count matches `len(documents)`; otherwise rebuilds. |
+| `SemanticSearch` | `search` | `(query: str, limit: int) -> list[tuple[dict, float]]` | Ranks documents by cosine similarity and returns top `limit` `(doc, score)` tuples. |
+| `ChunkedSemanticSearch` | `build_chunk_embeddings` | `(documents: list[dict]) -> np.ndarray` | Chunks descriptions (`max_chunk_size=4, overlap=1`), embeds chunks, and writes `chunk_embeddings.npy` + `chunk_metadata.json`. |
+| `ChunkedSemanticSearch` | `load_or_create_chunk_embeddings` | `(documents: list[dict]) -> np.ndarray` | Loads cached chunk vectors + metadata when both exist; otherwise rebuilds. |
+| `ChunkedSemanticSearch` | `search_chunks` | `(query: str, limit: int = 10) -> list[dict[str, Any]]` | Scores every chunk, aggregates max score per movie ID, and resolves movies via `document_map`. |
+| Module | `cosine_similarity` | `(vec1: np.ndarray, vec2: np.ndarray) -> float` | Computes cosine similarity in `[-1.0, 1.0]` (returns `0.0` for zero vectors). |
+| Module | `chunking_command` | `(text: str, chunk_size: int, overlap: int) -> list[str]` | Fixed-size sliding-window word chunking. |
+| Module | `semantic_chunk` | `(text: str, max_chunk_size: int, overlap: int) -> list[str]` | Sentence-boundary regex chunking (`(?<=[.!?])\s+`) with bounds validation. |
+| Module | `verify_model` / `embed_text` / `verify_embedding` / `embed_query` / `search_command` / `embed_chunks` | CLI helper wrappers | High-level helper functions invoked by `cli/semantic_search_cli.py`. |
+
+#### `cli/hybrid_search.py`
+| Class / Scope | Symbol | Signature | Description |
+|---|---|---|---|
+| `HybridSearch` | `__init__` | `(documents: list[dict]) -> None` | Loads/creates chunk embeddings and auto-builds/saves `InvertedIndex` if missing. |
+| `HybridSearch` | `_bm25_search` | `(query: str, limit: int) -> list[tuple[int, dict, float]]` | Loads `InvertedIndex` and executes `bm25_search(query, limit)`. |
+| `HybridSearch` | `weighted_search` | `(query: str, alpha: float, limit: int = 5) -> list[dict]` | Min-max normalizes BM25 & semantic scores and ranks by `hybrid_score`. |
+| `HybridSearch` | `rrf_search` | `(query: str, k: int = 60, limit: int = 10) -> list[dict]` | Fuses BM25 (skipping `bm25_score <= 0`) and chunked semantic ranks using RRF. |
+| Module | `normalize_scores` | `(scores: list[float]) -> list[float]` | Min-max normalizes scores to `[0.0, 1.0]` (`[]` if empty, `[1.0, ...]` if uniform). |
+| Module | `hybrid_score` | `(bm25_score: float, semantic_score: float, alpha: float = 0.5) -> float` | Computes `alpha * bm25_score + (1 - alpha) * semantic_score`. |
+| Module | `rrf_score` | `(rank: int, k: int = 60) -> float` | Computes `1 / (k + rank)`. |
+| Module | `enhance_query` | `(query: str, method: str) -> str \| None` | Calls OpenRouter (`openrouter/free`) via `OpenAI` client to enhance a query with `"spell"`, `"rewrite"`, or `"expand"`. Raises `RuntimeError` if `OPENROUTER_API_KEY` is missing. |
+
 ## 3. Cache Inventory
 
 | Engine | Files | Location | Rebuilt when… |
 |---|---|---|---|
-| Keyword | `index.pkl`, `docmap.pkl`, `term_frequencies.pkl`, `doc_lengths.pkl` | Repo root `cache/` (`CACHE_DIR`) | `keyword_search_cli.py build` |
+| Keyword | `index.pkl`, `docmap.pkl`, `term_frequencies.pkl`, `doc_lengths.pkl` | Repo root `cache/` (`CACHE_DIR`) | `keyword_search_cli.py build` (or auto-built by `HybridSearch.__init__` if `index.pkl` is missing) |
 | Semantic (doc) | `movie_embeddings.npy` | Repo root `cache/` (`CACHE_DIR`) | File missing or row count ≠ `len(documents)` |
-| Semantic (chunk) | `chunk_embeddings.npy`, `chunk_metadata.json` | Repo root `cache/` (`CACHE_DIR`) | Either file is missing |
+| Semantic (chunk) | `chunk_embeddings.npy`, `chunk_metadata.json` | Repo root `cache/` (`CACHE_DIR`) | Either file is missing (triggered via `embed-chunks`, `search-chunked`, or `HybridSearch`) |
 
-## 4. Semantic CLI → Code Wiring (`cli/semantic_search_cli.py`)
+## 4. CLI → Code Wiring
 
-| Subcommand | Calls | Uses |
-|---|---|---|
-| `verify` | `verify_model()` | `SemanticSearch` |
-| `embed_text` / `embed_query` | `embed_text()` / `embed_query()` | `SemanticSearch.generate_embedding()` |
-| `verify_embeddings` | `verify_embedding()` | `SemanticSearch.load_or_create_embeddings()` |
-| `search` | `search_command()` | `SemanticSearch.search()` |
-| `chunk` / `semantic_chunk` | `chunking_command()` / `semantic_chunk()` | Standalone chunking helpers |
-| `embed_chunks` | `embed_chunks()` | `ChunkedSemanticSearch.load_or_create_chunk_embeddings()` |
-| `search-chunked` | Inline in `semantic_search_cli.py` | `ChunkedSemanticSearch.search_chunks()` |
+### Keyword CLI (`cli/keyword_search_cli.py`)
+
+| Subcommand | Arguments | Calls | Uses |
+|---|---|---|---|
+| `build` | *(none)* | `build_command()` | `InvertedIndex.build()` + `save()` |
+| `search` | `query` | `search_command()` | `InvertedIndex.get_documents()` |
+| `tf` | `doc_id term` | `tf_command()` | `InvertedIndex.get_tf()` |
+| `idf` | `term` | `idf_command()` | `InvertedIndex.get_idf()` |
+| `tfidf` | `doc_id term` | `tf_idf_command()` | `InvertedIndex.get_tf_idf()` |
+| `bm25idf` | `term` | `bm25_idf_command()` | `InvertedIndex.get_bm25_idf()` |
+| `bm25tf` | `doc_id term [k1] [b]` | `bm25_tf_command()` | `InvertedIndex.get_bm25_tf()` |
+| `bm25search` | `query [limit]` | `bm25_search_command()` | `InvertedIndex.bm25_search()` |
+
+### Semantic CLI (`cli/semantic_search_cli.py`)
+
+| Subcommand | Arguments | Calls | Uses |
+|---|---|---|---|
+| `verify` | *(none)* | `verify_model()` | `SemanticSearch` |
+| `embed_text` / `embed_query` | `text` / `query` | `embed_text()` / `embed_query()` | `SemanticSearch.generate_embedding()` |
+| `verify_embeddings` | *(none)* | `verify_embedding()` | `SemanticSearch.load_or_create_embeddings()` |
+| `search` | `query [--limit N]` | `search_command()` | `SemanticSearch.search()` |
+| `chunk` / `semantic-chunk` | `text [--chunk-size/--max-chunk-size] [--overlap]` | `chunking_command()` / `semantic_chunk()` | Standalone chunking helpers |
+| `embed-chunks` | *(none)* | `embed_chunks()` | `ChunkedSemanticSearch.load_or_create_chunk_embeddings()` |
+| `search-chunked` | `query [--limit N]` | Inline in `semantic_search_cli.py` | `ChunkedSemanticSearch.search_chunks()` |
+
+### Hybrid CLI (`cli/hybrid_search_cli.py`)
+
+| Subcommand | Arguments | Calls | Uses |
+|---|---|---|---|
+| `normalize` | `[scores ...]` | `normalize_scores()` | Min-max score normalization |
+| `weighted-search` | `query [--alpha F] [--limit N]` | `HybridSearch.weighted_search()` | `InvertedIndex.bm25_search()` + `ChunkedSemanticSearch.search_chunks()` + `normalize_scores()` + `hybrid_score()` |
+| `rrf-search` | `query [--k N] [--limit N] [--enhance {spell,rewrite,expand}]` | `enhance_query()` (optional) + `HybridSearch.rrf_search()` | OpenRouter LLM (`openrouter/free`) + `InvertedIndex.bm25_search()` + `ChunkedSemanticSearch.search_chunks()` + `rrf_score()` |
 
 ## 5. Corrections & Fix Log
 
@@ -582,9 +707,12 @@ for i, res in enumerate(results, start=1):
   - Implemented `ChunkedSemanticSearch.search_chunks()` and the `search-chunked` CLI command.
   - Fixed 1-based movie lookup (`document_map[movie_idx]`), unified all cache paths on `CACHE_DIR`, fixed stale-cache rebuild in `load_or_create_embeddings`, and hardened `semantic_chunk()` edge cases.
   - Implemented `normalize_scores()`, `hybrid_score()`, `rrf_score()`, `HybridSearch.weighted_search()`, `HybridSearch.rrf_search()`, and the `normalize` / `weighted-search` / `rrf-search` CLI commands in `cli/hybrid_search.py` and `cli/hybrid_search_cli.py`, with clean `argparse` flags, pure Python float scores, zero-score BM25 filtering for RRF, consistent 100-char document snippets, and accurate type hints.
+  - Added LLM query enhancement (`enhance_query()` supporting `spell`, `rewrite`, and `expand`) via OpenRouter (`openrouter/free` with the `openai` SDK and `python-dotenv`), wired into `rrf-search --enhance`, along with the standalone `cli/test_llm.py` smoke test.
   - Corrected `ChunkedSemanticSearch.search_chunks()` return type hint (`list[dict[str, Any]]`) and docstring to match its actual dict output.
 - **Optional next improvements:**
   1. Vectorize cosine similarity in `search_chunks()` using NumPy matrix multiplication for faster queries over large chunk sets.
   2. Round `search_chunks()` score to 4 decimals (`round(float(score), 4)`) to match CLI display precision.
   3. Validate `len(chunk_embeddings) == len(chunk_metadata)` when loading cached chunk files.
-  4. Filter zero-score documents inside `InvertedIndex.bm25_search()` itself (so all callers skip non-matches automatically) and move toward reranking / LLM RAG augmentation.
+  4. Filter zero-score documents inside `InvertedIndex.bm25_search()` itself (so all callers skip non-matches automatically) and forward `args.k1`/`args.b` in `bm25_tf_command()`.
+  5. Clean up unused imports in `cli/hybrid_search.py`, handle unknown `method` values in `enhance_query()` with a `ValueError`, and append expanded terms to the original query for `--enhance expand` (or adjust the prompt).
+  6. Add cross-encoder/LLM reranking and final RAG answer generation on top of retrieved documents.

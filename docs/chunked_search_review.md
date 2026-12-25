@@ -25,11 +25,11 @@ These changes were made to ensure the semantic and chunked retrieval engines are
 | **Chunking robustness** | `semantic_chunk` returned `[]` for 1-sentence texts when `overlap=1`, returned `[""]` on empty text, and entered an infinite loop if `overlap >= max_chunk_size`. | Validates parameters (`ValueError` on invalid bounds), returns `[]` on empty text, and preserves short/1-sentence inputs as a single chunk. | Safe for arbitrary CLI inputs and future datasets with short blurbs or empty fields — no silent document loss and no hung processes. |
 | **Maintainability & onboarding** | `cli/semantic_search.py` had no docstrings or complete type hints, and `README.md` was out of sync with newer CLI commands (`embed_chunks`, `embed_query`). | Full Google-style docstrings + type annotations in `cli/semantic_search.py`, plus `docs/architecture.md`, `docs/chunked_search_review.md`, and synced `README.md`. | Returning to the project after weeks away takes minutes instead of re-reading every line to remember schemas, invariants, and cache contracts. |
 
-### Downstream Impact on Future Hybrid Search & RAG
+### Downstream Impact on Hybrid Search & RAG
 
-Because this repo's next milestone is **hybrid search** (fusing BM25 scores from `InvertedIndex` with semantic/chunked scores from `SemanticSearch` / `ChunkedSemanticSearch`), two of these fixes directly unblock that work:
-1. **Consistent document identity:** Both `InvertedIndex.docmap` and `SemanticSearch.document_map` now reliably key movies by `document["id"]`, so merging ranked lists by movie ID won't misalign scores across different movies.
-2. **Single shared cache root (`CACHE_DIR`):** A hybrid search CLI that loads both `index.pkl` and `chunk_embeddings.npy` in the same process now finds every artifact in `<repo_root>/cache/` without path workarounds.
+These fixes directly enabled the **hybrid search** engine now implemented in `cli/hybrid_search.py` (`HybridSearch.weighted_search()` and `HybridSearch.rrf_search()`), which fuses BM25 scores/ranks from `InvertedIndex` with chunked semantic scores/ranks from `ChunkedSemanticSearch`:
+1. **Consistent document identity:** Both `InvertedIndex.docmap` and `SemanticSearch.document_map` reliably key movies by `document["id"]`, so merging ranked lists by movie ID aligns scores accurately across engines.
+2. **Single shared cache root (`CACHE_DIR`):** `HybridSearch` loads (or builds) both `index.pkl` and `chunk_embeddings.npy` in the same process directly from `<repo_root>/cache/` without path workarounds.
 
 ---
 
@@ -353,6 +353,6 @@ Verified with automated checks covering:
 ## Remaining Optional Improvements (Not Applied Yet)
 
 1. **Vectorize cosine similarity** in `search_chunks` with NumPy matrix-vector multiplication (`(chunk_embeddings @ query_embedding) / norms`) instead of a Python loop over every chunk.
-2. **Fix `search_chunks` return type hint & docstring** (currently annotated as `list[tuple[dict[str, Any], float]]` instead of `list[dict[str, Any]]`) and use `round(float(score), 4)` to match `:.4f` CLI printing.
+2. **Align `search_chunks` score precision**: the return type hint & docstring were fixed to `list[dict[str, Any]]` (see [`docs/architecture.md`](./architecture.md)), while `round(score, 3)` can still be updated to `round(float(score), 4)` to match `:.4f` CLI printing and avoid `np.float32` scalars.
 3. **Cache consistency check** in `load_or_create_chunk_embeddings` (`len(self.chunk_embeddings) == len(self.chunk_metadata)`).
-4. **CLI naming consistency**: align `search-chunked` with the underscore style used by other subcommands (`embed_chunks`, `verify_embeddings`, `semantic_chunk`) and wrap setup in a helper function in `cli/semantic_search.py`.
+4. **CLI naming consistency**: unify subcommand naming across `cli/semantic_search_cli.py` (currently `embed-chunks`, `semantic-chunk`, `search-chunked` use hyphens while `embed_text`, `verify_embeddings`, `embed_query` use underscores) and wrap `search-chunked` setup in a helper function in `cli/semantic_search.py`.
