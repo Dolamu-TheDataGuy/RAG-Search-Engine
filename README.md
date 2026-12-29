@@ -388,7 +388,7 @@ python hybrid_search_cli.py rrf-search "action movie with bear" --enhance expand
 
 </details>
 
-For internal class layouts, full method/function references, attribute schemas, and chronological fix notes, see [`docs/architecture.md`](./docs/architecture.md) and [`docs/chunked_search_review.md`](./docs/chunked_search_review.md).
+For internal class layouts, full method/function references, attribute schemas, and chronological bug-fix & lessons-learned notes, see [`docs/Architecture_Lesson_Learnt.md`](./docs/Architecture_Lesson_Learnt.md).
 
 ---
 
@@ -408,8 +408,8 @@ RAG-Search-Engine/
 │       ├── search_utils.py       # Shared paths (CACHE_DIR), constants & data loaders (movies.json, stopwords)
 │       └── __init__.py
 ├── docs/
-│   ├── architecture.md           # Developer notes: class/function map, data structures, CLI wiring, fix log
-│   └── chunked_search_review.md  # Detailed review notes & fixes for chunked semantic search
+│   ├── Architecture_Lesson_Learnt.md  # Unified architecture reference, review notes, bug fixes & lessons learned
+│   └── chunked_search_review.md       # Original standalone chunked-search review (merged into Architecture_Lesson_Learnt.md)
 ├── data/                         # Corpus + stopwords (you provide — see Data setup)
 │   ├── movies.json               #   not committed (.gitignore)
 │   └── stopwords.txt
