@@ -11,26 +11,29 @@ Quick refresher for how the search engines, cache files, and CLI commands fit to
   - `SemanticSearch`: embeds each movie as one vector (`"<title>: <description>"`) with `all-MiniLM-L6-v2` and ranks documents by cosine similarity.
   - `ChunkedSemanticSearch(SemanticSearch)`: inherits `all-MiniLM-L6-v2` (`model_name="all-MiniLM-L6-v2"`), splits each movie's `description` into overlapping 4-sentence chunks (`overlap=1`), and stores chunk vectors alongside parallel metadata.
   - Wired via `cli/semantic_search_cli.py`.
-- **Hybrid engine & query enhancement** — `cli/hybrid_search.py`
+- **Hybrid engine, query enhancement & reranking** — `cli/hybrid_search.py`
   - `HybridSearch`: combines `InvertedIndex` (BM25) and `ChunkedSemanticSearch` (dense chunk embeddings using `all-MiniLM-L6-v2`) for weighted (`weighted_search`) and Reciprocal Rank Fusion (`rrf_search`) hybrid search.
   - Fusion helpers: `normalize_scores()` (min-max normalization to `[0.0, 1.0]`), `hybrid_score()` (`alpha * bm25 + (1 - alpha) * semantic`), and `rrf_score()` (`1 / (k + rank)`).
   - LLM query enhancement: `enhance_query(query, method)` supporting `"spell"`, `"rewrite"`, and `"expand"` via OpenRouter (`openrouter/free`) using the OpenAI Python SDK.
-  - Wired via `cli/hybrid_search_cli.py`.
+  - Stage 2 reranking: `rerank_results(query, results, rerank_method, limit)` supporting `"cross_encoder"` (local `CrossEncoder("cross-encoder/ms-marco-TinyBERT-L2-v2")` — offline, no API key), `"individual"` (pointwise 0–10 LLM scoring), and `"batch"` (listwise LLM JSON ID ranking with defensive `_parse_ranked_ids()` parsing).
+  - Wired via `cli/hybrid_search_cli.py` (with `5x` candidate over-fetching when `--rerank-method` is active).
 - **LLM smoke test** — `cli/test_llm.py`
   - Standalone script that loads `OPENROUTER_API_KEY` from `.env`, sends a test chat completion request to OpenRouter (`openrouter/free`), and prints the response plus prompt/completion token usage.
 - **Shared utilities** — `cli/lib/search_utils.py`
   - `load_movies()`, `load_stopwords()`, BM25 defaults (`DEFAULT_SEARCH_LIMIT`, `BM25_K1`, `BM25_B`), `PROJECT_ROOT`, and `CACHE_DIR`.
 
-### Text Embedding Model Summary
+### Local Neural Models Summary (Bi-Encoder & Cross-Encoder)
 
-| Engine / Class | Model | Library | Vector Dimensions | Where Configured |
-|---|---|---|---|---|
-| `SemanticSearch` | `all-MiniLM-L6-v2` | `sentence-transformers` (`SentenceTransformer`) | `384` | `cli/semantic_search.py` (`__init__(self, model="all-MiniLM-L6-v2")`) |
-| `ChunkedSemanticSearch` | `all-MiniLM-L6-v2` | `sentence-transformers` (`SentenceTransformer`) | `384` | `cli/semantic_search.py` (`__init__(self, model_name="all-MiniLM-L6-v2")`) |
-| `HybridSearch` (semantic leg) | `all-MiniLM-L6-v2` | Inherited via `ChunkedSemanticSearch()` | `384` | `cli/hybrid_search.py` (uses default `ChunkedSemanticSearch()`) |
+| Engine / Function | Role & Architecture | Model | Library / Class | Output Format | Where Configured |
+|---|---|---|---|---|---|
+| `SemanticSearch` | Stage 1 Bi-Encoder (doc-level) | `all-MiniLM-L6-v2` | `sentence-transformers` (`SentenceTransformer`) | `384`-dim dense vector | `cli/semantic_search.py` (`__init__(self, model="all-MiniLM-L6-v2")`) |
+| `ChunkedSemanticSearch` | Stage 1 Bi-Encoder (chunk-level) | `all-MiniLM-L6-v2` | `sentence-transformers` (`SentenceTransformer`) | `384`-dim dense vector | `cli/semantic_search.py` (`__init__(self, model_name="all-MiniLM-L6-v2")`) |
+| `HybridSearch` (semantic leg) | Stage 1 Bi-Encoder (inherited) | `all-MiniLM-L6-v2` | Inherited via `ChunkedSemanticSearch()` | `384`-dim dense vector | `cli/hybrid_search.py` (uses default `ChunkedSemanticSearch()`) |
+| `rerank_results(..., "cross_encoder")` | Stage 2 Cross-Encoder (joint pair scoring) | `cross-encoder/ms-marco-TinyBERT-L2-v2` | `sentence-transformers` (`CrossEncoder`) | Single unbounded float logit (`(-∞, +∞)`) | `cli/hybrid_search.py` (`rerank_results`) |
 
-- Neither `cli/semantic_search_cli.py` nor `cli/hybrid_search_cli.py` overrides the default model.
-- Check loaded model details and max sequence length anytime with `python cli/semantic_search_cli.py verify`.
+- Neither `cli/semantic_search_cli.py` nor `cli/hybrid_search_cli.py` overrides the default models.
+- All local neural models run **offline with no API key** (downloaded once from Hugging Face and cached locally by `sentence-transformers`).
+- Check loaded bi-encoder details and max sequence length anytime with `python cli/semantic_search_cli.py verify`.
 
 ### LLM Integration Summary
 
@@ -221,6 +224,12 @@ Composes both engines inside one search coordinator:
   }
   ```
 
+- **`rerank_results(query, results, rerank_method, limit)`** → `list[dict]`:
+  Preserves every Stage 1 RRF field above and attaches one method-specific field before sorting and slicing to `limit`:
+  - `rerank_method == "cross_encoder"` → adds `"cross_encoder_score": float` (unbounded raw logit from `cross-encoder/ms-marco-TinyBERT-L2-v2`; can be negative; higher = more relevant).
+  - `rerank_method == "individual"` → adds `"rerank_score": float` (pointwise `0.0–10.0` LLM rating).
+  - `rerank_method == "batch"` → adds `"rerank_rank": int` (contiguous `1..N` ordinal rank from listwise LLM JSON ID array, with automatic RRF fallback for omitted docs).
+
 ---
 
 ### Complete Method & Function Reference
@@ -274,6 +283,8 @@ Composes both engines inside one search coordinator:
 | Module | `hybrid_score` | `(bm25_score: float, semantic_score: float, alpha: float = 0.5) -> float` | Computes `alpha * bm25_score + (1 - alpha) * semantic_score`. |
 | Module | `rrf_score` | `(rank: int, k: int = 60) -> float` | Computes `1 / (k + rank)`. |
 | Module | `enhance_query` | `(query: str, method: str) -> str \| None` | Calls OpenRouter (`openrouter/free`) via `OpenAI` client to enhance a query with `"spell"`, `"rewrite"`, or `"expand"`. Raises `RuntimeError` if `OPENROUTER_API_KEY` is missing. |
+| Module | `_parse_ranked_ids` | `(raw_response: str) -> list[int]` | Defensively extracts an integer ID list from raw LLM output using flat bracket regex `r"\[[^\[\]]*\]"`, trailing-comma cleanup, `json.loads()`, and `bool`-safe `int()` conversion. |
+| Module | `rerank_results` | `(query: str, results: list[dict], rerank_method: str, limit: int) -> list[dict]` | Reranks Stage 1 RRF candidates using `"cross_encoder"` (local `CrossEncoder("cross-encoder/ms-marco-TinyBERT-L2-v2")`, no API key), `"individual"` (pointwise 0–10 LLM calls with 3s sleep), or `"batch"` (single listwise LLM call) and returns top `limit`. |
 
 ## 3. Cache Inventory
 
@@ -316,7 +327,7 @@ Composes both engines inside one search coordinator:
 |---|---|---|---|
 | `normalize` | `[scores ...]` | `normalize_scores()` | Min-max score normalization |
 | `weighted-search` | `query [--alpha F] [--limit N]` | `HybridSearch.weighted_search()` | `InvertedIndex.bm25_search()` + `ChunkedSemanticSearch.search_chunks()` + `normalize_scores()` + `hybrid_score()` |
-| `rrf-search` | `query [--k N] [--limit N] [--enhance {spell,rewrite,expand}] [--rerank-method {batch,individual}]` | `enhance_query()` (optional) + `HybridSearch.rrf_search()` + `rerank_results()` (optional) | OpenRouter LLM (`openrouter/free`) + `InvertedIndex.bm25_search()` + `ChunkedSemanticSearch.search_chunks()` + `rrf_score()` + `_parse_ranked_ids()` |
+| `rrf-search` | `query [--k N] [--limit N] [--enhance {spell,rewrite,expand}] [--rerank-method {batch,individual,cross_encoder}]` | `enhance_query()` (optional) + `HybridSearch.rrf_search()` + `rerank_results()` (optional) | OpenRouter LLM (`openrouter/free`) + `InvertedIndex.bm25_search()` + `ChunkedSemanticSearch.search_chunks()` + `rrf_score()` + `CrossEncoder("cross-encoder/ms-marco-TinyBERT-L2-v2")` + `_parse_ranked_ids()` |
 
 ## 5. Corrections & Fix Log
 
@@ -341,7 +352,8 @@ Chronological log of additions, refactors, and bug fixes with before/after snipp
 | 13 | [2026-12-26 15:46](#2026-12-26-1546-0100-llm-batch-reranking-bug-2-fixed-rank-gaps-duplicate-ranks-and-rank-inversion-on-hallucinated-or-duplicate-ids-clihybrid_searchpy) | Bug Fix | LLM Batch Reranking Bug #2: Rank Gaps, Duplicate Ranks & Rank Inversion (`cli/hybrid_search.py`) | Assign `rerank_rank` from the accepted output length (`len(reranked_results) + 1`) in both loops—never from raw LLM output indices—to prevent gaps, duplicates, and fallback rank inversions. |
 | 14 | [2026-12-26 16:34](#2026-12-26-1634-0100-llm-batch-reranking-bug-3-fixed-greedy-regex--unguarded-json--int-parsing-clihybrid_searchpy) | Bug Fix | LLM Batch Reranking Bug #3: Greedy Regex, Trailing-Comma JSON & `bool`/`int` Parsing via `_parse_ranked_ids()` (`cli/hybrid_search.py`) | Isolate flat `[...]` chunks with `r"\[[^\[\]]*\]"` (where `^` inside `[...]` means NOT), check `[raw_response] + list(reversed(hits))`, strip trailing commas (`re.sub(r",\s*\]", "]", ...)`), guard `json.loads()`/`int()`, and skip `bool` (`isinstance(item, bool)`) since `bool` subclasses `int` (`int(True) == 1`). |
 | 15 | [2026-12-26 17:05](#2026-12-26-1705-0100-llm-reranking-bug-4-fixed-unguarded-nonestrip-in-individual-mode--risky-auto-imports-clihybrid_searchpy) | Bug Fix | LLM Reranking Bug #4: Unguarded `None.strip()` in `individual` Mode & Risky Auto-Imports (`cli/hybrid_search.py`) | Always guard SDK content with `(message.content or "").strip()` since `content` is `str \| None`, and prune accidental IDE auto-imports (`http.client`, `pydoc.doc`, `openai.api_key/responses`) so unused globals can't mask `NameError`s or break across SDK versions. |
-| 16 | [2026-12-26 19:21](#2026-12-26-1921-0100-cross-encoder-reranking-explained-bi-encoder-vs-cross-encoder-vs-llm-rerankers) | Concept | Cross-Encoder Reranking Mental Model: Bi-Encoder vs. Cross-Encoder vs. LLM Rerankers | Bi-encoders (`all-MiniLM-L6-v2`) pre-compute vectors independently for fast Stage 1 retrieval; Cross-Encoders (`ms-marco-MiniLM-L-6-v2`) score `(query, doc)` pairs together with full cross-attention for accurate, fast (<1s), offline Stage 2 reranking, outputting unbounded float logits (not `/10` scores). |
+| 16 | [2026-12-26 19:21](#2026-12-26-1921-0100-cross-encoder-reranking-explained-bi-encoder-vs-cross-encoder-vs-llm-rerankers) | Concept & Addition | Cross-Encoder Reranking Conceptualization & Implementation (`cross-encoder/ms-marco-TinyBERT-L2-v2`) | Bi-encoders (`all-MiniLM-L6-v2`) pre-compute vectors independently for fast Stage 1 retrieval; Cross-Encoders (`ms-marco-TinyBERT-L2-v2`) score `(query, doc)` pairs together with full cross-attention for accurate, fast (<1s), offline Stage 2 reranking, outputting unbounded float logits (not `/10` scores) and bounded by Stage 1's recall ceiling (`limit * 5` over-fetch). |
+| 17 | [2026-12-29 03:51](#2026-12-29-0351-0100-cross-encoder-score-pairing--type-conversion-optimization-clihybrid_searchpy) | Bug Fix & Optimization | Cross-Encoder Score Pairing (`zip`) & Float Conversion (`cli/hybrid_search.py`) | Replace `results.index(result)` + raw `np.float32` assignment with `for result, score in zip(results, scores): result['cross_encoder_score'] = float(score)` to eliminate `O(N²)` deep dict-equality scans, avoid duplicate-dict collision risk, and emit JSON-serializable native Python floats. |
 
 ---
 
@@ -1183,38 +1195,56 @@ raw_score = (responses.choices[0].message.content or "").strip()
 Imagine hiring for one role (**user query**) from **5,000 applicants** (**movies**):
 
 1. **Stage 1 — Bi-Encoder (`all-MiniLM-L6-v2`, used in `ChunkedSemanticSearch`) = Blind Resume Screening**
-   - Each movie is encoded into a fixed 384-dimensional vector **in advance**, never knowing what the query will be (`cache/chunk_embeddings.npy`).
+   - Each movie chunk is encoded into a fixed 384-dimensional vector **in advance**, never knowing what the query will be (`cache/chunk_embeddings.npy`).
    - The query is encoded into its own 384-dimensional vector **separately**, never seeing the movies.
    - Relevance is estimated by cosine similarity between the two independent vectors.
    - **Strength:** Blazingly fast (milliseconds over thousands of documents because document vectors are pre-computed).
-   - **Limitation:** Query and document never compare word-to-word directly; subtle nuances get compressed into one fixed vector.
+   - **Limitation (The Information Bottleneck):** Compressing an entire multi-sentence passage into one fixed vector forces the model to guess what might be asked later; query tokens and document tokens never compare word-to-word directly, so subtle phrasing, negation, or multi-hop intent can be lost.
 
-2. **Stage 2 — Cross-Encoder (e.g., `cross-encoder/ms-marco-MiniLM-L-6-v2`) = Face-to-Face Interview with the Top 25 Finalists**
-   - Both texts are fed into the transformer **together as one single input**:
+2. **Stage 2 — Cross-Encoder (`cross-encoder/ms-marco-TinyBERT-L2-v2`, used in `rerank_results`) = Face-to-Face Interview with the Top 25 Finalists**
+   - Both texts are concatenated and fed into the transformer **together as one single input**:
      ```text
      [CLS]  "family movie about bears"  [SEP]  "Paddington - A young Peruvian bear travels to London..."  [SEP]
      ```
-   - Every token in the query attends directly to every token in the movie description (full cross-attention).
-   - Instead of producing a 384-dim embedding, it outputs **one single unbounded float relevance score** (raw logit, e.g., `+6.42` for a strong match, `-5.18` for an irrelevant match; higher = more relevant).
-   - **Strength:** Significantly higher ranking accuracy than a bi-encoder.
-   - **Limitation:** Cannot be pre-computed because the score depends on the specific `(query, document)` pair—too slow to run across all 5,000 documents, ideal for reranking the top `limit * 5` candidates.
+   - Inside every transformer self-attention layer, **every token in the query attends directly to every token in the movie title and description** (full cross-attention). For example, `"family"` can attend directly to `"young"`, `"children"`, or `"warm-hearted"`, while `"bears"` attends to `"Peruvian bear"` — and `"not scary"` can directly penalize horror descriptions.
+   - Instead of producing a 384-dim embedding, a linear classification head on `[CLS]` outputs **one single unbounded float relevance score (logit)** (e.g., `+6.42` for a strong match, `-5.18` for an irrelevant match; higher = more relevant).
+   - **Strength:** Substantially higher ranking accuracy than a bi-encoder while staying 100% local, offline, deterministic, and sub-second for 25–50 candidates.
+   - **Limitation:** Cannot be pre-computed because the score depends on the specific `(query, document)` pair — running it on all 5,000 movies at query time would be far too slow (O(N) full forward passes per query).
 
-#### The Two-Stage Retrieval Funnel
+#### The Two-Stage Retrieval Funnel & Recall Ceiling
 ```text
   5,000 movies
        │
        ▼  Stage 1: Fast Retrieval  (BM25 + Bi-Encoder Chunk Search → RRF)
           Pre-computed index & embeddings → milliseconds
-  Top 25 finalists  (args.limit * 5)
+  Top 25 finalists  (fetch_limit = args.limit * 5)
        │
-       ▼  Stage 2: Cross-Encoder Reranking  (reads all 25 (query, doc) pairs together)
-          Deep word-to-word cross-attention → < 1 second locally
-  Top 5 final results
+       ▼  Stage 2: Cross-Encoder Reranking  (reads all 25 (query, title - doc) pairs together)
+          Deep token-to-token cross-attention → < 1 second locally on CPU
+  Top 5 final results  (args.limit)
 ```
+
+- **Why `5×` over-fetching matters:** Stage 2 has a strict **recall ceiling** — it can only reorder candidates handed to it by Stage 1. If the true best movie ranked #14 in Stage 1 RRF and you only fetched `limit = 5`, the cross-encoder would never even see it. Fetching `limit * 5` (e.g., 25 candidates for top 5) gives the cross-encoder room to rescue high-relevance matches without blowing up latency.
+- **Why full descriptions matter:** Truncating `"document"` to 100 characters in Stage 1 starves the cross-encoder of plot evidence; keeping full descriptions in `search_chunks()` and `rrf_search()` lets cross-attention inspect the complete summary (up to the model's 512-token BERT context window).
+
+#### Understanding Cross-Encoder Logits & Model Choices
+
+- **Unbounded raw logits (negative scores are normal!):**
+  - Cross-encoders trained with binary cross-entropy / ranking loss on MS MARCO output **raw logits** in `(-∞, +∞)`, not cosine similarities in `[-1, 1]` and not `/10` ratings.
+  - A score of `-2.15` does not mean a bug — it simply means the model thinks the pair is less relevant than a `+4.80` pair. Only **relative ordering** determines the final ranking.
+  - If a bounded `(0, 1)` confidence score is ever wanted for UI display, applying the logistic sigmoid $\sigma(x) = \frac{1}{1 + e^{-x}}$ maps logits monotonically to `(0, 1)` without changing rank order.
+- **Why `cross-encoder/ms-marco-TinyBERT-L2-v2` (and drop-in alternatives):**
+  - **MS MARCO** (*Microsoft MAchine Reading COmprehension*) is a large-scale passage-ranking dataset built from real Bing search queries and human-annotated relevant passages, making models fine-tuned on it strong general-purpose query→document rerankers.
+  - This repo uses **`cross-encoder/ms-marco-TinyBERT-L2-v2`** — a distilled **2-layer** TinyBERT architecture optimized for ultra-fast CPU inference.
+  - **Speed vs. accuracy spectrum** (all drop-in replacements via `CrossEncoder("<name>")`):
+    - `cross-encoder/ms-marco-TinyBERT-L2-v2` (2 layers) → fastest on CPU, ideal default for interactive CLI queries.
+    - `cross-encoder/ms-marco-MiniLM-L-6-v2` (6 layers) → balanced speed and stronger nuance accuracy.
+    - `cross-encoder/ms-marco-MiniLM-L-12-v2` (12 layers) → highest accuracy of the MS MARCO MiniLM family, slower on CPU.
+- **Token window caveat:** BERT/TinyBERT cross-encoders truncate combined `[CLS] query [SEP] doc [SEP]` inputs at **512 tokens**, which comfortably fits almost all movie descriptions in `movies.json`, though very long documents in other corpora would need chunk-level reranking.
 
 #### Comparison: Bi-Encoder vs. Cross-Encoder vs. LLM Rerankers
 
-| Dimension | Bi-Encoder (`all-MiniLM-L6-v2`) | LLM `individual` (Pointwise) | LLM `batch` (Listwise) | **Cross-Encoder (`ms-marco-MiniLM-L-6-v2`)** |
+| Dimension | Bi-Encoder (`all-MiniLM-L6-v2`) | LLM `individual` (Pointwise) | LLM `batch` (Listwise) | **Cross-Encoder (`ms-marco-TinyBERT-L2-v2`)** |
 |---|---|---|---|---|
 | **Role in pipeline** | Stage 1 fast retrieval | Stage 2 reranking | Stage 2 reranking | **Stage 2 reranking** |
 | **Input encoding** | Query & doc encoded **separately** | 1 `(query, doc)` per prompt | All candidates in 1 prompt | `(query, doc)` pair encoded **together** |
@@ -1222,19 +1252,72 @@ Imagine hiring for one role (**user query**) from **5,000 applicants** (**movies
 | **Runs where?** | Locally (`sentence-transformers`) | Remote API (OpenRouter) | Remote API (OpenRouter) | **Locally** (`sentence-transformers`) |
 | **Latency (25 docs)** | Milliseconds | ~75s (with `sleep(3)`) | ~2–5s (1 API call) | **< 1 second** |
 | **Cost & reliability** | $0, offline, deterministic | Rate limits, `None` risk | Rate limits, JSON parsing risk | **$0, offline, deterministic** |
-| **Output format** | Cosine similarity (`-1.0` to `1.0`) | `0–10` float (`rerank_score`) | `1..N` int (`rerank_rank`) | **Unbounded float logit** (can be negative; higher = better) |
+| **Output format** | Cosine similarity (`-1.0` to `1.0`) | `0–10` float (`rerank_score`) | `1..N` int (`rerank_rank`) | **Unbounded float logit** (`cross_encoder_score`, higher = better) |
 
 #### Usage Pattern (`sentence-transformers`)
 ```python
 from sentence_transformers import CrossEncoder
 
-cross_encoder = CrossEncoder("cross-encoder/ms-marco-MiniLM-L-6-v2")
+cross_encoder = CrossEncoder("cross-encoder/ms-marco-TinyBERT-L2-v2")
 pairs = [[query, f"{doc.get('title', '')} - {doc.get('document', '')}"] for doc in results]
-scores = cross_encoder.predict(pairs)  # one float logit per (query, doc) pair
+scores = cross_encoder.predict(pairs)  # one float32 logit per (query, doc) pair
+
+for doc, score in zip(results, scores):
+    doc["cross_encoder_score"] = float(score)  # convert np.float32 -> plain Python float
+
+sorted_results = sorted(results, key=lambda x: x["cross_encoder_score"], reverse=True)
 ```
+*(Prefer `zip(results, scores)` + `float(score)` over index lookups for O(N) pairing and plain Python float serialization; for repeated queries in a long-lived process, instantiate `CrossEncoder` once and reuse it rather than reloading weights on every call.)*
 
 #### Key Takeaway
-- Pair a **fast Bi-Encoder + BM25 (RRF)** in Stage 1 with a **local Cross-Encoder** in Stage 2 ("retrieve fast, rerank smart"). Remember that Cross-Encoder outputs are **unbounded logits** (including negative numbers), so CLI display should format them as raw scores (e.g., `Cross Encoder Score: 4.812`), never `/10`.
+- Pair a **fast Bi-Encoder + BM25 (RRF)** in Stage 1 with a **local Cross-Encoder** in Stage 2 ("retrieve fast, rerank smart"). Always over-fetch Stage 1 (`limit * 5`) so the cross-encoder has high-recall candidates to work with, and format Cross-Encoder outputs as raw unbounded logits (e.g., `Cross Encoder Score: 4.812`), never `/10`.
+
+---
+
+### [2026-12-29 03:51 +01:00] Cross-Encoder Score Pairing & Type Conversion Optimization (`cli/hybrid_search.py`)
+
+#### Pre-Change (Before)
+Initial version had an `UnboundLocalError` typo (`for result in result:`), followed by an intermediate `results.index(result)` lookup storing raw NumPy `float32` scalars:
+```python
+# Before (cli/hybrid_search.py — rerank_results, cross_encoder branch)
+# Initial typo:
+for result in result:
+    result['cross_encoder_score'] = scores[results.index(result)]
+
+# Intermediate fix (functional, but O(N²) + NumPy scalar):
+for result in results:
+    result['cross_encoder_score'] = scores[results.index(result)]
+```
+
+#### Post-Change (After)
+```python
+# After (cli/hybrid_search.py — rerank_results, cross_encoder branch)
+for result, score in zip(results, scores):
+    result['cross_encoder_score'] = float(score)
+```
+
+#### Why the Change Was Carried Out (Under the Hood)
+1. **Correctness (`UnboundLocalError` + `.index()` collision risk):**
+   - The original `for result in result:` referenced the loop variable before assignment and immediately raised `UnboundLocalError` at runtime.
+   - Even after fixing the variable name to `results`, `results.index(result)` searches from index `0` using **value equality (`==`)** rather than positional alignment. If two candidate dicts ever held identical values, `.index()` would always return the *first* matching index and assign the wrong score to the second item. `zip(results, scores)` guarantees exact 1-to-1 positional pairing directly matching the order in which `pair` was constructed for `cross_encoder.predict(pair)`.
+2. **Type hygiene at the ML/Python boundary (`np.float32` → `float`):**
+   - `CrossEncoder.predict()` returns a NumPy `ndarray` of `np.float32` values. Storing raw `np.float32` inside result dicts breaks standard `json.dumps(results)` (`TypeError: Object of type float32 is not JSON serializable`) and makes dict schemas inconsistent with `rrf_score` and `rerank_score` (both native Python `float`s). Casting `float(score)` converts each score cleanly at the boundary.
+3. **Readability & Pythonic clarity:** `zip(results, scores)` expresses the parallel-sequence invariant explicitly in one line without redundant reverse-lookup machinery.
+
+#### Performance Implications
+
+| Metric | Before (`results.index(result)`) | After (`zip(results, scores)`) | Impact |
+|---|---|---|---|
+| **Time complexity** | **$O(N^2 \cdot K)$** (where $K$ is dict comparison cost across full title & description strings) | **$O(N)$** (single lock-step pass, zero equality comparisons) | Eliminates quadratic scaling as Stage 2 candidate pools grow |
+| **Lookup comparisons (`N = 25`, default `--limit 5`)** | Up to $25 \times 26 / 2 = 325$ dict scans | **$0$** index scans (25 direct iterator steps) | Negligible wall-clock diff at $N=25$, cleaner CPU cache profile |
+| **Lookup comparisons (`N = 500`, e.g., `--limit 100`)** | Up to $125,250$ dict scans | **$0$** index scans (500 direct iterator steps) | Avoids unnecessary Python-level overhead scaling quadratically |
+| **Extra memory** | None (beyond temporary scan overhead) | **$O(1)$** (lazy `zip` iterator — no intermediate list allocated) | Zero additional memory overhead |
+| **Downstream serialization** | Fails `json.dumps()` on `np.float32` | Native Python `float` — immediately JSON- and API-ready | Safe for future API/RAG evaluation logging without extra conversion passes |
+
+*(Note: While `zip()` eliminates Python loop overhead, the dominant runtime cost in the `cross_encoder` branch remains loading `CrossEncoder("cross-encoder/ms-marco-TinyBERT-L2-v2")` on every call — caching/reusing that model instance across queries is tracked in Section 6.)*
+
+#### Key Takeaway
+- Never use `list.index(item)` inside a `for item in list:` loop to align a parallel array — use `zip(results, scores)` (or `enumerate()`) for guaranteed `O(N)` positional pairing, and cast NumPy scalars with `float(score)` at engine boundaries.
 
 ## 6. Status & Next Improvements
 
@@ -1244,13 +1327,14 @@ scores = cross_encoder.predict(pairs)  # one float logit per (query, doc) pair
   - Implemented `normalize_scores()`, `hybrid_score()`, `rrf_score()`, `HybridSearch.weighted_search()`, `HybridSearch.rrf_search()`, and the `normalize` / `weighted-search` / `rrf-search` CLI commands in `cli/hybrid_search.py` and `cli/hybrid_search_cli.py`, with clean `argparse` flags, pure Python float scores, zero-score BM25 filtering for RRF, and accurate type hints.
   - Removed `[:100]` description truncation in `ChunkedSemanticSearch.search_chunks()` and `HybridSearch.rrf_search()` so downstream rerankers and RAG prompts receive full movie descriptions.
   - Added LLM query enhancement (`enhance_query()` supporting `spell`, `rewrite`, and `expand`) via OpenRouter (`openrouter/free` with the `openai` SDK and `python-dotenv`), wired into `rrf-search --enhance`, along with the standalone `cli/test_llm.py` smoke test.
-  - Implemented LLM reranking (`rerank_results()` supporting `individual` pointwise and `batch` listwise modes) with `5x` candidate over-fetching in `rrf-search --rerank-method`, defensive `_parse_ranked_ids()` parsing, contiguous `rerank_rank` assignment, `None`-safe response handling, and cleaned-up imports.
+  - Implemented Stage 2 reranking (`rerank_results()`) with `5x` candidate over-fetching in `rrf-search --rerank-method`, supporting `individual` (pointwise LLM), `batch` (listwise LLM with defensive `_parse_ranked_ids()` parsing, contiguous `rerank_rank` assignment, and `None`-safe handling), and `cross_encoder` (local `CrossEncoder("cross-encoder/ms-marco-TinyBERT-L2-v2")` with `O(N)` `zip(results, scores)` pairing and native `float(score)` conversion).
   - Corrected `ChunkedSemanticSearch.search_chunks()` return type hint (`list[dict[str, Any]]`) and docstring to match its actual dict output.
 - **Optional next improvements:**
-  1. Vectorize cosine similarity in `search_chunks()` using NumPy matrix multiplication (`(chunk_embeddings @ query_embedding) / norms`) for faster queries over large chunk sets.
-  2. Round `search_chunks()` score to 4 decimals (`round(float(score), 4)`) to match `:.4f` CLI display precision and avoid `np.float32` scalars.
-  3. Validate `len(chunk_embeddings) == len(chunk_metadata)` when loading cached chunk files.
-  4. Unify CLI subcommand naming in `cli/semantic_search_cli.py` (currently `embed-chunks`, `semantic-chunk`, `search-chunked` use hyphens while `embed_text`, `verify_embeddings`, `embed_query` use underscores) and wrap `search-chunked` setup in a helper function in `cli/semantic_search.py`.
-  5. Filter zero-score documents inside `InvertedIndex.bm25_search()` itself (so all callers skip non-matches automatically) and forward `args.k1`/`args.b` in `bm25_tf_command()`.
-  6. Handle unknown `method` values in `enhance_query()` with a `ValueError`, and append expanded terms to the original query for `--enhance expand` (or adjust the prompt).
-  7. Add cross-encoder reranking, evaluation metrics, and final RAG answer generation on top of retrieved documents.
+  1. **Cache `CrossEncoder` instance across calls (`cli/hybrid_search.py`):** reuse a single loaded `CrossEncoder("cross-encoder/ms-marco-TinyBERT-L2-v2")` instance (e.g., module-level lazy singleton or `HybridSearch` attribute) rather than reloading model weights on every `rerank_results()` invocation.
+  2. Vectorize cosine similarity in `search_chunks()` using NumPy matrix multiplication (`(chunk_embeddings @ query_embedding) / norms`) for faster queries over large chunk sets.
+  3. Round `search_chunks()` score to 4 decimals (`round(float(score), 4)`) to match `:.4f` CLI display precision and avoid `np.float32` scalars.
+  4. Validate `len(chunk_embeddings) == len(chunk_metadata)` when loading cached chunk files.
+  5. Unify CLI subcommand naming in `cli/semantic_search_cli.py` (currently `embed-chunks`, `semantic-chunk`, `search-chunked` use hyphens while `embed_text`, `verify_embeddings`, `embed_query` use underscores) and wrap `search-chunked` setup in a helper function in `cli/semantic_search.py`.
+  6. Filter zero-score documents inside `InvertedIndex.bm25_search()` itself (so all callers skip non-matches automatically) and forward `args.k1`/`args.b` in `bm25_tf_command()`.
+  7. Handle unknown `method` values in `enhance_query()` with a `ValueError`, and append expanded terms to the original query for `--enhance expand` (or adjust the prompt).
+  8. Add retrieval evaluation metrics (Precision@k, Recall@k, MRR, NDCG) and final RAG answer generation on top of retrieved & reranked documents.

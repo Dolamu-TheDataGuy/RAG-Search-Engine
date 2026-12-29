@@ -2,7 +2,7 @@
 
 > A from-scratch search engine that powers the **retrieval** half of Retrieval-Augmented Generation — finding the most relevant passages in a corpus so an LLM can answer with grounded context instead of guessing.
 
-Built in pure Python over a sample **movies** corpus, it implements three retrieval strategies from first principles: **keyword search** (BM25), **semantic search** (document-level and sentence-chunked embeddings + cosine similarity), and a **hybrid** strategy that fuses the two.
+Built in pure Python over a sample **movies** corpus, it implements a full **two-stage retrieval pipeline** from first principles: **keyword search** (BM25), **semantic search** (document-level and sentence-chunked bi-encoder embeddings + cosine similarity), **hybrid fusion** (Weighted & Reciprocal Rank Fusion), **LLM query enhancement**, and **Stage 2 reranking** (pointwise LLM, listwise LLM, and local **Cross-Encoder** reranking).
 
 ---
 
@@ -14,17 +14,18 @@ Built in pure Python over a sample **movies** corpus, it implements three retrie
   - [Engine Comparison at a Glance](#engine-comparison-at-a-glance)
   - [1. Keyword Search Engine (BM25)](#1-keyword-search-engine-bm25)
   - [2. Semantic Search Engine (Document & Chunked)](#2-semantic-search-engine-document--chunked)
-  - [3. Hybrid Search Engine (Weighted, RRF & LLM Query Enhancement)](#3-hybrid-search-engine-weighted-rrf--llm-query-enhancement)
+  - [3. Hybrid Search Engine (Weighted, RRF, Query Enhancement & Reranking)](#3-hybrid-search-engine-weighted-rrf-query-enhancement--reranking)
     - [A. Score Normalizer (`normalize`)](#a-score-normalizer-normalize--normalize_scores)
     - [B. Weighted Hybrid Search (`weighted-search`)](#b-weighted-hybrid-search-weighted-search--hybridsearchweighted_search)
     - [C. Reciprocal Rank Fusion (`rrf-search`)](#c-reciprocal-rank-fusion-rrf-search--hybridsearchrrf_search)
     - [D. LLM Query Enhancer Parsers (`--enhance`)](#d-llm-query-enhancer-parsers---enhance-under-rrf-search--enhance_query)
+    - [E. Stage 2 Reranking & Cross-Encoder Conceptualization (`--rerank-method`)](#e-stage-2-reranking--cross-encoder-conceptualization---rerank-method-under-rrf-search--rerank_results)
 - [Project structure](#project-structure)
 - [Getting started](#getting-started)
 - [Data setup](#data-setup)
 - [Usage — keyword search](#usage--keyword-search)
 - [Usage — semantic search](#usage--semantic-search)
-- [Usage — hybrid search & query enhancement](#usage--hybrid-search--query-enhancement)
+- [Usage — hybrid search, query enhancement & reranking](#usage--hybrid-search-query-enhancement--reranking)
 - [Key concepts explained](#key-concepts-explained)
 - [Caching](#caching)
 - [Configuration](#configuration)
@@ -35,7 +36,7 @@ Built in pure Python over a sample **movies** corpus, it implements three retrie
 
 ## Why this project
 
-Most people reach for a library (`rank_bm25`, `faiss`, LangChain) and never see what happens underneath. This repo builds the retrieval layer **by hand** — the inverted index, the TF-IDF and BM25 maths, document and chunk embeddings, cosine similarity, sliding-window chunking, min-max score normalization, weighted & Reciprocal Rank Fusion (RRF) hybrid search, and LLM-powered query enhancement — so every moving part is visible and tunable. It's an educational, readable reference for *how search actually works* before the final RAG answer generation stage.
+Most people reach for a library (`rank_bm25`, `faiss`, LangChain) and never see what happens underneath. This repo builds the retrieval layer **by hand** — the inverted index, the TF-IDF and BM25 maths, document and chunk embeddings, cosine similarity, sliding-window chunking, min-max score normalization, weighted & Reciprocal Rank Fusion (RRF) hybrid search, LLM-powered query enhancement, and Stage 2 reranking (LLM pointwise/listwise + local Cross-Encoder) — so every moving part is visible and tunable. It's an educational, readable reference for *how modern multi-stage search actually works* before the final RAG answer generation stage.
 
 ---
 
@@ -46,44 +47,46 @@ Most people reach for a library (`rank_bm25`, `faiss`, LangChain) and never see 
 ```mermaid
 flowchart LR
     Q[User query] --> R
-    subgraph RET["🔎 Retrieval — THIS REPO"]
+    subgraph RET["🔎 Retrieval & Reranking — THIS REPO"]
         direction TB
         C[(Corpus)] --> IDX[Index / embeddings]
-        R[Search:<br/>keyword · semantic · hybrid] --> TOP[Top-k relevant docs]
+        R["Stage 1 Retrieval:<br/>keyword · semantic · hybrid"] --> POOL["Top-N candidates<br/>(5× over-fetch)"]
         IDX --> R
+        POOL --> RR["Stage 2 Reranking:<br/>Cross-Encoder · LLM"]
+        RR --> TOP[Top-k relevant docs]
     end
     TOP --> GEN["🧠 Generation<br/>(LLM composes the answer)"]
     GEN --> A[Grounded answer]
 ```
 
-**This repository implements the retrieval half** — the part responsible for turning a query into the most relevant documents. Retrieval quality is the ceiling on RAG quality: if the right passage isn't retrieved, no LLM can use it. Getting this layer right is the point.
+**This repository implements the retrieval & reranking half** — the part responsible for turning a query into the most relevant documents. Retrieval quality is the ceiling on RAG quality: if the right passage isn't retrieved and ranked near the top, no LLM can use it. Getting this layer right is the point.
 
 ---
 
 ## The Search Engines Explained
 
-This repository implements **three distinct search engines** — each solving a weakness of the previous one. You can run them independently to see how they behave on the exact same query, or combine them through the Hybrid engine.
+This repository implements **three distinct search engines** — each solving a weakness of the previous one — topped with an optional **Stage 2 reranker** to sharpen final precision. You can run them independently to see how they behave on the exact same query, or combine them through the Hybrid engine.
 
 ```mermaid
 flowchart TD
     Q["User Query"] --> KW["1️⃣ Keyword Engine<br/>InvertedIndex + BM25<br/>(Exact lexical matching)"]
     Q --> SEM["2️⃣ Semantic Engine<br/>all-MiniLM-L6-v2 + Cosine<br/>(Document & Chunked meaning)"]
-    Q --> HYB["3️⃣ Hybrid Engine<br/>BM25 + Chunked Semantic<br/>(Weighted · RRF · LLM Enhance)"]
+    Q --> HYB["3️⃣ Hybrid Engine<br/>BM25 + Chunked Semantic<br/>(Weighted · RRF · Enhance · Rerank)"]
 
     KW --> OUT1["Fast exact-term ranking"]
     SEM --> OUT2["Concept & passage ranking"]
-    HYB --> OUT3["Best of both worlds"]
+    HYB --> OUT3["Best recall + sharpest precision"]
 ```
 
 ### Engine Comparison at a Glance
 
 | Dimension | 1️⃣ Keyword (`InvertedIndex`) | 2️⃣ Semantic — Document (`SemanticSearch`) | 2️⃣ Semantic — Chunked (`ChunkedSemanticSearch`) | 3️⃣ Hybrid (`HybridSearch`) |
 |---|---|---|---|---|
-| **How it matches** | Exact stemmed token overlap | Whole-document dense vector similarity | Best-matching 4-sentence chunk similarity | Fuses BM25 + Chunked Semantic (+ optional LLM query enhancement) |
-| **Scoring signal** | BM25 (TF saturation + IDF + length norm) | Cosine similarity (`[-1, 1]`) | Max chunk cosine similarity per movie (`[-1, 1]`) | Weighted min-max score (`[0, 1]`) or Reciprocal Rank Fusion (`1 / (k + rank)`) |
-| **Representation** | Inverted index + term counters (`*.pkl`) | 1 × 384-dim vector per movie (`.npy`) | Many 384-dim chunk vectors + metadata (`.npy` + `.json`) | Reuses both `index.pkl` and `chunk_embeddings.npy` |
-| **Best at** | Actor names, exact titles, rare keywords, jargon | Broad theme / mood / paraphrase queries | Specific plot points buried inside long descriptions | Real-world queries mixing specific names, vague memories, and typos |
-| **Blind spot** | Synonyms & paraphrases (`"film"` ≠ `"movie"`) | Diluted details in long plots; misses exact IDs/names | Still misses exact lexical names/titles | Slightly more latency & parameters (`--alpha`, `--k`, `--enhance`) |
+| **How it matches** | Exact stemmed token overlap | Whole-document dense vector similarity (Bi-Encoder) | Best-matching 4-sentence chunk similarity (Bi-Encoder) | Fuses BM25 + Chunked Semantic (+ optional LLM `--enhance` & Stage 2 `--rerank-method`) |
+| **Scoring signal** | BM25 (TF saturation + IDF + length norm) | Cosine similarity (`[-1, 1]`) | Max chunk cosine similarity per movie (`[-1, 1]`) | Weighted min-max (`[0, 1]`) or RRF (`Σ 1/(k + rank)`), optionally reranked via Cross-Encoder logit or LLM |
+| **Representation** | Inverted index + term counters (`*.pkl`) | 1 × 384-dim vector per movie (`.npy`) | Many 384-dim chunk vectors + metadata (`.npy` + `.json`) | Reuses `index.pkl` + `chunk_embeddings.npy`; Stage 2 reads full `(query, title + description)` text |
+| **Best at** | Actor names, exact titles, rare keywords, jargon | Broad theme / mood / paraphrase queries | Specific plot points buried inside long descriptions | Real-world queries mixing specific names, vague memories, typos, and nuanced intent |
+| **Blind spot** | Synonyms & paraphrases (`"film"` ≠ `"movie"`) | Diluted details in long plots; misses exact IDs/names | Still misses exact lexical names/titles | Slightly more latency & knobs (`--alpha`, `--k`, `--enhance`, `--rerank-method`) |
 | **CLI entry point** | `cli/keyword_search_cli.py` | `cli/semantic_search_cli.py` | `cli/semantic_search_cli.py` | `cli/hybrid_search_cli.py` |
 
 <details>
@@ -178,11 +181,11 @@ flowchart LR
 
 ---
 
-### 3. Hybrid Search Engine (Weighted, RRF & LLM Query Enhancement)
+### 3. Hybrid Search Engine (Weighted, RRF, Query Enhancement & Reranking)
 
 **Files:** `cli/hybrid_search.py` · `cli/hybrid_search_cli.py`
 
-The Hybrid engine (`HybridSearch`) combines the **precision of BM25** with the **meaning awareness of Chunked Semantic Search**. On initialization, it loads (or auto-builds) both `InvertedIndex` and `ChunkedSemanticSearch` from the unified `cache/` directory.
+The Hybrid engine (`HybridSearch`) combines the **precision of BM25** with the **meaning awareness of Chunked Semantic Search**, and optionally adds **LLM query enhancement** before retrieval and **Stage 2 reranking** (`cross_encoder`, `batch`, or `individual`) after fusion. On initialization, it loads (or auto-builds) both `InvertedIndex` and `ChunkedSemanticSearch` from the unified `cache/` directory.
 
 ```mermaid
 flowchart TD
@@ -199,13 +202,20 @@ flowchart TD
     ENH -- "spell" --> E1["LLM Spell Fix<br/>(typos only)"]
     ENH -- "rewrite" --> E2["LLM Query Rewrite<br/>(concise search terms)"]
     ENH -- "expand" --> E3["LLM Query Expansion<br/>(synonyms & concepts)"]
-    ENH -- "none" --> RPOOL["Fetch limit × 500 candidates<br/>from BM25 & Chunked Semantic"]
+    ENH -- "none" --> RPOOL["Stage 1: Fetch candidates<br/>(5× over-fetch if reranking)"]
     E1 --> RPOOL
     E2 --> RPOOL
     E3 --> RPOOL
     RPOOL --> RFILT["Drop BM25 non-matches<br/>(bm25_score ≤ 0)"]
     RFILT --> RFUSE["rrf_score(rank, k)<br/>Σ 1 / (k + rank)"]
-    RFUSE --> ROUT["Top-k Ranked Movies"]
+    RFUSE --> RR{"--rerank-method?"}
+    RR -- "none" --> ROUT["Top-k Ranked Movies"]
+    RR -- "cross_encoder" --> RR1["Local Cross-Encoder<br/>ms-marco-TinyBERT-L2-v2<br/>(full cross-attention logits)"]
+    RR -- "batch" --> RR2["LLM Listwise Rerank<br/>(1 call → ranked ID list)"]
+    RR -- "individual" --> RR3["LLM Pointwise Rerank<br/>(N calls → 0–10 score)"]
+    RR1 --> ROUT
+    RR2 --> ROUT
+    RR3 --> ROUT
 ```
 
 Below is a visual breakdown of every component and CLI sub-parser inside `cli/hybrid_search_cli.py`.
@@ -309,6 +319,7 @@ $$\text{RRF}(d) = \sum_{e \in \{\text{BM25}, \text{Semantic}\}} \frac{1}{k + \te
 | | `--k` | `int` (default: `60`) | Rank smoothing constant in `1 / (k + rank)` |
 | | `--limit` | `int` (default: `10`) | Maximum number of top results to return |
 | | `--enhance` | `str` (choices: `spell`, `rewrite`, `expand`; default: `None`) | Optional LLM query enhancement mode before retrieval |
+| | `--rerank-method` | `str` (choices: `cross_encoder`, `batch`, `individual`; default: `None`) | Optional Stage 2 reranker over `limit * 5` RRF candidates |
 
 <details>
 <summary><strong>🧮 Interactive Walkthrough: Consensus wins in RRF (<code>k = 60</code>)</strong></summary>
@@ -333,6 +344,7 @@ Compare two movies with `k = 60`:
 | **Sensitive to score outliers?** | ⚠️ Somewhat | ✅ Immune |
 | **Tunable keyword/semantic bias?** | ✅ Directly via `--alpha` | ➖ Equal engine weight (tuned via `--k`) |
 | **Supports LLM `--enhance`?** | ❌ Not wired on this parser | ✅ Built in (`spell`, `rewrite`, `expand`) |
+| **Supports Stage 2 `--rerank-method`?** | ❌ Not wired on this parser | ✅ Built in (`cross_encoder`, `batch`, `individual`) |
 | **Best default for general RAG** | Great when you want explicit α control | ⭐ **Recommended default** for robust fusion |
 
 </details>
@@ -384,7 +396,115 @@ python hybrid_search_cli.py rrf-search "action movie with bear" --enhance expand
 ```
 *Broadens vocabulary (`action thriller bear chase fight adventure`) to surface relevant descriptions that use different synonyms.*
 
-> **Graceful fallback:** If the LLM returns an empty response, `cli/hybrid_search_cli.py` logs a message and seamlessly falls back to searching with your original query. (Requires `OPENROUTER_API_KEY` in `.env` — see [Optional LLM setup](#optional-llm-setup-for-query-enhancement).)
+> **Graceful fallback:** If the LLM returns an empty response, `cli/hybrid_search_cli.py` logs a message and seamlessly falls back to searching with your original query. (Requires `OPENROUTER_API_KEY` in `.env` — see [Optional LLM setup](#optional-llm-setup-for-query-enhancement--llm-reranking).)
+
+</details>
+
+---
+
+#### E. Stage 2 Reranking & Cross-Encoder Conceptualization (`--rerank-method` under `rrf-search` / `rerank_results`)
+
+Stage 1 retrieval (`BM25 + Bi-Encoder → RRF`) is built for **speed and recall** across all 5,000 movies. Once it narrows the corpus down to a short candidate pool, **Stage 2 reranking** inspects each candidate's **full title + description** alongside the query to produce a much sharper final ordering.
+
+##### The Two-Stage Retrieval Funnel & 5× Over-Fetching
+
+When `--rerank-method` is passed to `rrf-search`, the CLI automatically **over-fetches `limit * 5` candidates** from Stage 1 (e.g., requesting `--limit 5` pulls the top **25** RRF candidates) before handing them to `rerank_results()`:
+
+```text
+  5,000 movies
+       │
+       ▼  Stage 1: Fast Retrieval  (BM25 + Bi-Encoder Chunk Search → RRF)
+          Pre-computed index & embeddings → milliseconds
+  Top 25 finalists  (fetch_limit = args.limit * 5)
+       │
+       ▼  Stage 2: Deep Reranking  (Cross-Encoder · LLM Batch · LLM Individual)
+          Reads full (query, title - description) pairs
+  Top 5 final results  (args.limit)
+```
+
+> [!IMPORTANT]
+> **The Recall Ceiling:** A Stage 2 reranker can **only reorder documents that Stage 1 retrieved**. Over-fetching (`limit * 5`) gives the reranker enough headroom to promote relevant movies that landed at rank #12 or #21 in RRF—without paying Stage 2's compute cost on all 5,000 documents. This is also why `search_chunks()` and `rrf_search()` return **full movie descriptions** rather than `[:100]` previews (truncation happens only when printing in the CLI).
+
+##### Cross-Encoder Conceptualization: Bi-Encoder vs. Cross-Encoder
+
+Think of hiring for one role (**user query**) from **5,000 applicants** (**movies**):
+
+1. **Bi-Encoder (`all-MiniLM-L6-v2`, Stage 1) = Blind Resume Screening**
+   - Every movie chunk is compressed into a fixed 384-dim vector **ahead of time** without ever seeing the query (`cache/chunk_embeddings.npy`).
+   - At search time, the query is encoded **separately** into its own 384-dim vector, and relevance is approximated by **cosine similarity**.
+   - **Trade-off:** Millisecond speed over thousands of documents, but suffers from the **single-vector information bottleneck**—query tokens and document tokens never compare directly.
+
+2. **Cross-Encoder (`cross-encoder/ms-marco-TinyBERT-L2-v2`, Stage 2) = Face-to-Face Interview with the Top 25 Finalists**
+   - Both texts are concatenated and fed into the transformer **together as one sequence**:
+     ```text
+     [CLS]  "family movie about bears"  [SEP]  "Paddington - A young Peruvian bear travels to London..."  [SEP]
+     ```
+   - Every token in the query attends directly to every token in the movie title and plot (**full cross-attention**), catching fine-grained relationships, negations, and exact intent.
+   - Instead of outputting a 384-dim embedding, a classification head outputs **one unbounded float relevance logit** (e.g., `+6.42` for a strong match, `-5.18` for an irrelevant match; higher = more relevant).
+   - **Trade-off:** Cannot be pre-computed (because each score depends on the specific `(query, doc)` pair), so it's too slow for 5,000 movies—but runs in **< 1 second locally on CPU** for 25–50 finalists, with **$0 API cost**, **zero rate limits**, and **100% deterministic offline execution**.
+
+```mermaid
+flowchart LR
+    subgraph BI["Bi-Encoder (Stage 1: all-MiniLM-L6-v2)"]
+        direction TB
+        BQ["Query"] --> BE1["Encoder"] --> BV1["384-dim vec"]
+        BD["Doc chunk"] --> BE2["Encoder<br/>(pre-computed)"] --> BV2["384-dim vec"]
+        BV1 --> BCOS["Cosine Similarity<br/>[-1.0, 1.0]"]
+        BV2 --> BCOS
+    end
+
+    subgraph CE["Cross-Encoder (Stage 2: ms-marco-TinyBERT-L2-v2)"]
+        direction TB
+        CP["[CLS] Query [SEP] Title - Full Doc [SEP]"] --> CM["Transformer<br/>(Full Cross-Attention)"]
+        CM --> CS["Raw Relevance Logit<br/>(-∞, +∞) · Higher = Better"]
+    end
+
+    BI -- "Top limit × 5 candidates" --> CE
+```
+
+> [!NOTE]
+> **Understanding Cross-Encoder Scores (Unbounded Logits):**
+> Cross-encoders trained on MS MARCO output **raw logits**, not percentages or `/10` ratings. Negative values (e.g., `-2.450`) are completely normal—what matters is **relative ordering** (`+6.1` > `+1.2` > `-2.4`). If you ever need a `[0, 1]` probability display, apply the sigmoid function $\sigma(x) = \frac{1}{1 + e^{-x}}$, which preserves the exact same ranking order.
+>
+> **Why `ms-marco-TinyBERT-L2-v2`?** Trained on Microsoft's MS MARCO passage-ranking benchmark (real search queries + human relevance judgments) and distilled down to just **2 transformer layers** for ultra-fast local CPU reranking. Larger drop-in models like `cross-encoder/ms-marco-MiniLM-L-6-v2` (6 layers) or `ms-marco-MiniLM-L-12-v2` (12 layers) trade a bit more latency for even higher accuracy.
+
+##### Comparing All 3 Reranking Modes (`--rerank-method`)
+
+| Dimension | `cross_encoder` ⭐ *(Recommended)* | `batch` (LLM Listwise) | `individual` (LLM Pointwise) |
+|---|---|---|---|
+| **How it scores** | Local neural cross-attention over `(query, doc)` pairs | Sends **all** candidates in 1 LLM prompt; returns ordered JSON ID array | Sends **1 candidate per LLM prompt**; asks for a `0–10` score |
+| **Model / Runtime** | `cross-encoder/ms-marco-TinyBERT-L2-v2` (local `sentence-transformers`) | OpenRouter `openrouter/free` (remote API) | OpenRouter `openrouter/free` (remote API) |
+| **API key needed?** | ❌ **No** — 100% offline & free | ✅ `OPENROUTER_API_KEY` | ✅ `OPENROUTER_API_KEY` |
+| **Latency (25 docs)** | **< 1 second** | ~2–5 seconds (1 API call) | ~75+ seconds (`3s` sleep between calls for free-tier rate limits) |
+| **Reliability** | Deterministic, no parsing failures | Hardened via `_parse_ranked_ids()` + RRF fallback | Regex float extraction + `None`-safe fallback (`0.0`) |
+| **Output field & scale** | `cross_encoder_score` (unbounded float logit) | `rerank_rank` (contiguous `1..N` int) | `rerank_score` (`0.0–10.0` float) |
+| **Best used when…** | You want fast, accurate, free, production-style Stage 2 reranking | You want an LLM to compare candidates side-by-side in 1 call | You want explicit per-movie `0–10` LLM relevance scores |
+
+<details>
+<summary><strong>✨ Interactive Try-It Cards: Exact CLI commands for all 3 rerankers</strong></summary>
+
+**1. Local Cross-Encoder reranking (`--rerank-method cross_encoder` — no API key needed)**
+```bash
+python hybrid_search_cli.py rrf-search "family movie about bears" --limit 5 --rerank-method cross_encoder
+```
+*Over-fetches top 25 RRF candidates, scores every `(query, title - description)` pair with `ms-marco-TinyBERT-L2-v2` in under a second, and returns the top 5.*
+
+**2. LLM Listwise batch reranking (`--rerank-method batch`)**
+```bash
+python hybrid_search_cli.py rrf-search "family movie about bears" --limit 5 --rerank-method batch
+```
+*Sends all 25 candidates in a single prompt so the LLM compares them side-by-side and returns a ranked JSON ID array (parsed defensively by `_parse_ranked_ids()`, with sequential ranks and automatic RRF fallback for omitted IDs).*
+
+**3. LLM Pointwise individual reranking (`--rerank-method individual`)**
+```bash
+python hybrid_search_cli.py rrf-search "family movie about bears" --limit 5 --rerank-method individual
+```
+*Scores each candidate independently from `0–10` (includes a 3-second delay between calls to respect OpenRouter free-tier rate limits).*
+
+**4. Full power pipeline: Query Enhancement + RRF + Cross-Encoder Reranking**
+```bash
+python hybrid_search_cli.py rrf-search "that bear movie in london with marmalade" --enhance rewrite --rerank-method cross_encoder --limit 5
+```
 
 </details>
 
@@ -400,8 +520,8 @@ RAG-Search-Engine/
 │   ├── keyword_search_cli.py     # CLI for keyword search (build, search, tf, idf, bm25…)
 │   ├── semantic_search_cli.py    # CLI for semantic search (embed, search, chunk, embed-chunks, search-chunked…)
 │   ├── semantic_search.py        # SemanticSearch & ChunkedSemanticSearch: embeddings, cosine, chunking, chunked search
-│   ├── hybrid_search_cli.py      # CLI for hybrid search (normalize, weighted-search, rrf-search + --enhance)
-│   ├── hybrid_search.py          # HybridSearch (weighted & RRF), normalize_scores, hybrid_score, rrf_score, enhance_query
+│   ├── hybrid_search_cli.py      # CLI for hybrid search (normalize, weighted-search, rrf-search + --enhance & --rerank-method)
+│   ├── hybrid_search.py          # HybridSearch (weighted & RRF), normalize_scores, hybrid_score, rrf_score, enhance_query, rerank_results, _parse_ranked_ids
 │   ├── test_llm.py               # Standalone smoke test for OpenRouter LLM connectivity
 │   └── lib/
 │       ├── keyword_search.py     # InvertedIndex: TF, IDF, TF-IDF, BM25
@@ -449,13 +569,13 @@ Dependencies and their roles:
 
 - **nltk** — the Porter stemmer used in the keyword tokenizer.
 - **numpy** — vector maths for cosine similarity and embedding storage.
-- **sentence-transformers** — the `all-MiniLM-L6-v2` model for semantic embeddings (downloaded automatically on first run).
-- **openai** — OpenAI-compatible client pointed at OpenRouter (`https://openrouter.ai/api/v1`) for LLM query enhancement (`--enhance`) and `cli/test_llm.py`.
+- **sentence-transformers** — powers both the `all-MiniLM-L6-v2` bi-encoder for semantic embeddings and the local `cross-encoder/ms-marco-TinyBERT-L2-v2` cross-encoder for Stage 2 reranking (both downloaded automatically on first run).
+- **openai** — OpenAI-compatible client pointed at OpenRouter (`https://openrouter.ai/api/v1`) for LLM query enhancement (`--enhance`), LLM reranking (`--rerank-method individual|batch`), and `cli/test_llm.py`.
 - **python-dotenv** — loads `OPENROUTER_API_KEY` from your local `.env` file.
 
-### Optional LLM setup (for query enhancement)
+### Optional LLM setup (for query enhancement & LLM reranking)
 
-Keyword, semantic, and non-enhanced hybrid searches run completely locally with no API key. To use `rrf-search --enhance {spell,rewrite,expand}` or `cli/test_llm.py`, add an OpenRouter API key to a `.env` file at the repository root (`.env` is git-ignored):
+Keyword, semantic, non-enhanced hybrid searches, and **Cross-Encoder reranking (`--rerank-method cross_encoder`)** all run **100% locally with no API key**. To use `rrf-search --enhance {spell,rewrite,expand}`, LLM reranking (`--rerank-method {individual,batch}`), or `cli/test_llm.py`, add an OpenRouter API key to a `.env` file at the repository root (`.env` is git-ignored):
 
 ```env
 OPENROUTER_API_KEY=your_openrouter_api_key_here
@@ -595,15 +715,15 @@ $ python semantic_search_cli.py search-chunked "heist inside someone's subconsci
 
 ---
 
-## Usage — hybrid search & query enhancement
+## Usage — hybrid search, query enhancement & reranking
 
-Run from `cli/` (or via `uv run cli/hybrid_search_cli.py ...`). `HybridSearch` automatically loads or builds both the inverted index (`cache/index.pkl`) and chunked semantic embeddings (`cache/chunk_embeddings.npy`) on initialization. For formulas, Mermaid flows, and interactive walkthroughs of every parser, see [3. Hybrid Search Engine](#3-hybrid-search-engine-weighted-rrf--llm-query-enhancement).
+Run from `cli/` (or via `uv run cli/hybrid_search_cli.py ...`). `HybridSearch` automatically loads or builds both the inverted index (`cache/index.pkl`) and chunked semantic embeddings (`cache/chunk_embeddings.npy`) on initialization. For formulas, Mermaid flows, Cross-Encoder conceptual diagrams, and interactive walkthroughs of every parser, see [3. Hybrid Search Engine](#3-hybrid-search-engine-weighted-rrf-query-enhancement--reranking).
 
 | Command | What it does | Example |
 |---|---|---|
 | `normalize [scores ...]` | Min-max normalize a list of float scores into `[0.0, 1.0]` | `python hybrid_search_cli.py normalize 0.5 2.3 1.2 0.5 0.1` |
 | `weighted-search <query> [--alpha F] [--limit N]` | **Weighted hybrid search** fusing normalized BM25 and chunked semantic scores (defaults: `--alpha 0.5`, `--limit 5`) | `python hybrid_search_cli.py weighted-search "dream heist" --alpha 0.5 --limit 5` |
-| `rrf-search <query> [--k N] [--limit N] [--enhance MODE]` | **Reciprocal Rank Fusion hybrid search** combining BM25 & semantic ranks (defaults: `--k 60`, `--limit 10`), with optional LLM query enhancement (`spell`, `rewrite`, `expand`) | `python hybrid_search_cli.py rrf-search "that bear movie with leo" --k 60 --limit 5 --enhance rewrite` |
+| `rrf-search <query> [--k N] [--limit N] [--enhance MODE] [--rerank-method MODE]` | **Reciprocal Rank Fusion hybrid search** (defaults: `--k 60`, `--limit 10`), with optional LLM query enhancement (`spell`, `rewrite`, `expand`) and Stage 2 reranking (`cross_encoder`, `batch`, `individual`) | `python hybrid_search_cli.py rrf-search "family movie about bears" --limit 5 --rerank-method cross_encoder` |
 
 ### Weighted hybrid search example
 
@@ -641,6 +761,30 @@ Supported `--enhance` modes (powered by `enhance_query()` via OpenRouter's `open
 - **`rewrite`** — rewrites vague conversational queries into a concise (<10 words), specific movie search query.
 - **`expand`** — appends relevant synonyms and related concepts that may appear in movie descriptions.
 
+### Stage 2 Cross-Encoder reranking example
+
+```text
+$ python hybrid_search_cli.py rrf-search "family movie about bears" --limit 3 --rerank-method cross_encoder
+Reranking top 3 results using cross_encoder method...
+
+1.  Paddington
+    Cross Encoder Score: 5.842
+   RRF Score: 0.032
+   BM25 Rank: 3, Semantic Rank: 1
+   A young Peruvian bear travels to London in search of a home. Finding himself lost and alone at Padd...
+
+2.  Brother Bear
+    Cross Encoder Score: 4.195
+   RRF Score: 0.029
+   BM25 Rank: 7, Semantic Rank: 4
+   When a young Inuit hunter needlessly kills a bear, he is magically changed into a bear himself as p...
+```
+
+Supported `--rerank-method` modes (over-fetches `limit * 5` RRF candidates, then reranks down to `limit`):
+- **`cross_encoder`** — local `cross-encoder/ms-marco-TinyBERT-L2-v2` (offline, free, `<1s`, unbounded float logits).
+- **`batch`** — single listwise OpenRouter LLM call comparing all candidates side-by-side (`rerank_rank: 1..N`).
+- **`individual`** — pointwise OpenRouter LLM call per candidate (`rerank_score: 0.0–10.0`, with 3s rate-limit spacing).
+
 ---
 
 ## Key concepts explained
@@ -670,6 +814,14 @@ Supported `--enhance` modes (powered by `enhance_query()` via OpenRouter's `open
 **Reciprocal Rank Fusion (`rrf_score` / `rrf_search`)** — ignores raw score scales altogether and fuses **rank positions** instead: `sum(1 / (k + rank))` across engines (default `k=60`). Zero-score BM25 documents are filtered out before ranking so non-matching movies never receive spurious BM25 rank credit, and unranked engines record `None` instead of `0`.
 
 **LLM query enhancement (`enhance_query`)** — improves recall and precision before retrieval by calling an LLM (via OpenRouter using the OpenAI Python SDK) to fix typos (`spell`), rewrite vague natural-language queries into concrete search terms (`rewrite`), or add domain synonyms (`expand`).
+
+**Two-stage retrieval & over-fetching** — modern search engines split retrieval into **Stage 1 (fast high-recall candidate generation)** over the entire corpus and **Stage 2 (deep high-precision reranking)** over a shortlist (`limit * 5` candidates). Stage 2 cannot rescue a document missing from Stage 1's shortlist (the **recall ceiling**), so over-fetching expands the pool enough for strong hidden matches to be promoted.
+
+**Bi-Encoder vs. Cross-Encoder** — a **bi-encoder** (`all-MiniLM-L6-v2`) encodes queries and documents *independently* into fixed 384-dim vectors so document embeddings can be pre-computed and searched in milliseconds, at the cost of a single-vector compression bottleneck. A **cross-encoder** (`cross-encoder/ms-marco-TinyBERT-L2-v2`) feeds `[CLS] query [SEP] title - description [SEP]` into the transformer *together*, enabling full token-to-token cross-attention and producing a single unbounded float **relevance logit** (higher = more relevant; negative values are normal).
+
+**Pointwise vs. Listwise vs. Cross-Encoder reranking** — `individual` (pointwise LLM) scores each movie `0–10` in isolation (`N` API calls); `batch` (listwise LLM) compares all candidates in one prompt to emit an ordered JSON ID list (defensively parsed by `_parse_ranked_ids()` with contiguous `rerank_rank` assignment and RRF fallback); `cross_encoder` scores every `(query, doc)` pair locally in `<1s` with zero API dependency.
+
+**Full text in retrieval vs. CLI truncation** — `ChunkedSemanticSearch.search_chunks()` and `HybridSearch.rrf_search()` return **full movie descriptions** rather than `[:100]` snippets so Stage 2 rerankers and future RAG prompts have complete plot context; display truncation (`[:100]`) lives strictly in the CLI presentation layer.
 
 ---
 
@@ -715,24 +867,27 @@ Hybrid search & LLM enhancement defaults live in `cli/hybrid_search.py` and `cli
 | RRF rank smoothing constant (`--k`) | `60` | `rrf_score` / `HybridSearch.rrf_search` / `cli/hybrid_search_cli.py` |
 | RRF search result limit (`--limit`) | `10` (retrieves `limit * 500` candidates per leg) | `HybridSearch.rrf_search` / `cli/hybrid_search_cli.py` |
 | Query enhancement (`--enhance`) | `None` (choices: `spell`, `rewrite`, `expand`) | `enhance_query` / `cli/hybrid_search_cli.py` |
-| LLM endpoint & model | `https://openrouter.ai/api/v1` (`openrouter/free`, key via `OPENROUTER_API_KEY`) | `enhance_query` (`cli/hybrid_search.py`) & `cli/test_llm.py` |
+| Stage 2 reranking (`--rerank-method`) | `None` (choices: `cross_encoder`, `batch`, `individual`) | `rerank_results` / `cli/hybrid_search_cli.py` |
+| Rerank over-fetch multiplier | `limit * 5` Stage 1 RRF candidates | `cli/hybrid_search_cli.py` (`fetch_limit`) |
+| Cross-Encoder model | `cross-encoder/ms-marco-TinyBERT-L2-v2` (local, unbounded float logits) | `rerank_results` (`cli/hybrid_search.py`) |
+| LLM pointwise rate-limit guard | `time.sleep(3)` between `individual` LLM calls | `rerank_results` (`cli/hybrid_search.py`) |
+| LLM endpoint & model | `https://openrouter.ai/api/v1` (`openrouter/free`, key via `OPENROUTER_API_KEY`) | `enhance_query`, `rerank_results` (`cli/hybrid_search.py`) & `cli/test_llm.py` |
 
 ---
 
 ## Roadmap
 
-- **Reranking stage** — add cross-encoder or LLM-based reranking over top hybrid candidates to sharpen top-k precision.
-- **Generation stage** — close the RAG loop by feeding top retrieved movie passages into an LLM prompt to compose grounded answers with citations.
-- **Performance & hardening** — vectorize cosine similarity in `search_chunks()` with NumPy matrix multiplication, filter zero-score documents directly inside `InvertedIndex.bm25_search()`, validate `len(chunk_embeddings) == len(chunk_metadata)` on cache load, and standardize CLI subcommand naming (`_` vs `-`).
+- **Generation stage** — close the RAG loop by feeding top retrieved & reranked movie passages into an LLM prompt to compose grounded answers with citations.
+- **Performance & hardening** — vectorize cosine similarity in `search_chunks()` with NumPy matrix multiplication, cache/reuse the `CrossEncoder` instance across calls (instead of reloading per query), filter zero-score documents directly inside `InvertedIndex.bm25_search()`, validate `len(chunk_embeddings) == len(chunk_metadata)` on cache load, and standardize CLI subcommand naming (`_` vs `-`).
 - **Tests & CI** — the workflow (`.github/workflows/demo.yml`) is currently a placeholder; wire it to run a real test suite.
-- **Evaluation** — add retrieval metrics (precision@k, recall@k, MRR) to compare keyword, document semantic, chunked semantic, weighted hybrid, RRF hybrid, and enhanced-query retrieval on the same benchmark queries.
+- **Evaluation** — add retrieval metrics (Precision@k, Recall@k, MRR, NDCG) to compare keyword, document semantic, chunked semantic, weighted hybrid, RRF hybrid, query-enhanced, and reranked retrieval on the same benchmark queries.
 
 ---
 
 ## Acknowledgements
 
 - Built as a hands-on study of information retrieval and the retrieval foundations of RAG.
-- Uses [`sentence-transformers`](https://www.sbert.net/) (`all-MiniLM-L6-v2`) for embeddings, [`nltk`](https://www.nltk.org/) for stemming, and [`openai`](https://github.com/openai/openai-python) + [OpenRouter](https://openrouter.ai/) for LLM query enhancement.
+- Uses [`sentence-transformers`](https://www.sbert.net/) (`all-MiniLM-L6-v2` bi-encoder & `cross-encoder/ms-marco-TinyBERT-L2-v2` cross-encoder), [`nltk`](https://www.nltk.org/) for stemming, and [`openai`](https://github.com/openai/openai-python) + [OpenRouter](https://openrouter.ai/) for LLM query enhancement and LLM reranking.
 
 ---
 

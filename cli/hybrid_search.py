@@ -223,12 +223,10 @@ def rerank_results(query:str, results: list[dict], rerank_method: str, limit: in
         pair = [[query, f"{doc.get('title', '')} - {doc.get('document', '')}"] for doc in results]
         cross_encoder = CrossEncoder("cross-encoder/ms-marco-TinyBERT-L2-v2")
         scores = cross_encoder.predict(pair)
-        for result in result:
-            result['cross_encoder_score'] = scores[results.index(result)]
+        for result, score in zip(results, scores):
+            result['cross_encoder_score'] = float(score)
         sorted_results = sorted(results, key=lambda x: x['cross_encoder_score'], reverse=True)
-        return sorted_results[:limit]
-            
-        
+        return sorted_results[:limit]     
 
     load_dotenv()
     api_key = os.getenv("OPENROUTER_API_KEY")
