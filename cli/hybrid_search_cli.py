@@ -1,5 +1,5 @@
 import argparse
-from hybrid_search import HybridSearch, normalize_scores, enhance_query
+from hybrid_search import HybridSearch, normalize_scores, enhance_query, rerank_results
 from lib.search_utils import load_movies
 
 def main() -> None:
@@ -18,7 +18,8 @@ def main() -> None:
     rrf_search_parser.add_argument("query", type=str, help="Search query")
     rrf_search_parser.add_argument("--k", type=int, default=60, help="parameter that controls the influence of the rank in the RRF score")
     rrf_search_parser.add_argument("--limit", type=int, default=10, help="Maximum number of results to return")
-    rrf_search_parser.add_argument("--enhance", type=str, choices=["spell", "rewrite", "expand"], help="Query enhancement method")    
+    rrf_search_parser.add_argument("--enhance", type=str, choices=["spell", "rewrite", "expand"], help="Query enhancement method")
+    rrf_search_parser.add_argument("--rerank-method", type=str, choices=['batch', 'individual', 'cross_encoder'], help="Reranking method")
     
     args = parser.parse_args()
 
@@ -44,11 +45,23 @@ def main() -> None:
                     print(f"Enhanced query ({args.enhance}):  '{args.query}' -> '{enhanced_query}")
                 else:
                     print(f"Query enhancement ({args.enhance}) failed. Using original query: '{args.query}'")
-            results = hybrid_search.rrf_search(query, args.k, args.limit)
+            fetch_limit = args.limit * 5 if args.rerank_method else args.limit
+            results = hybrid_search.rrf_search(query, args.k, fetch_limit)
+            
+            if args.rerank_method:
+                print(f"Reranking top {args.limit} results using {args.rerank_method} method...\n")
+                results = rerank_results(query, results, args.rerank_method, args.limit)
             for i, res in enumerate(results, start=1):
-                print(f"{i}. {res['title']}\n RRF Score: {res['rrf_score']:.3f}\n BM25 Rank: {res['bm25_rank']}, Semantic Rank: {res['semantic_rank']}\n {res['document']}...")
-            
-            
+                print(f"{i}.  {res['title']}")
+                if args.rerank_method == 'individual':
+                    print(f"  Reranked Score: {res['rerank_score']:.3f}/10")
+                elif args.rerank_method == 'cross_encoder':
+                    print(f"    Cross Encoder Score: {res['cross_encoder_score']:.3f}")
+                elif args.rerank_method == 'batch':
+                    print(f"  Rerank Rank: {res['rerank_rank']}")
+                print(f"   RRF Score: {res['rrf_score']:.3f}")
+                print(f"   BM25 Rank: {res['bm25_rank']}, Semantic Rank: {res['semantic_rank']}")
+                print(f"   {res['document'][:100]}...\n")
         case _:
             parser.print_help()
         

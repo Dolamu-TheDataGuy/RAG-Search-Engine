@@ -1,13 +1,15 @@
-from http import client
+import json
 import os
-from pyexpat.errors import messages
+import re
+import time
 
 from dotenv import load_dotenv
-from openai import OpenAI, api_key, responses
+from openai import OpenAI
 from openai.types.chat import ChatCompletionMessageParam
 
 from lib.keyword_search import InvertedIndex
 from semantic_search import ChunkedSemanticSearch
+from sentence_transformers import CrossEncoder
 
 
 class HybridSearch:
@@ -77,7 +79,7 @@ class HybridSearch:
             combined[doc_id] = {
                 "id": doc_id,
                 "title": doc["title"],
-                "document": doc["description"][:100],
+                "document": doc["description"],
                 "bm25_rank": rank,
                 "semantic_rank": None,
                 "rrf_score": rrf_score(rank, k),
@@ -165,7 +167,7 @@ def enhance_query(query: str, method: str) -> str | None:
         - "comedy with bear" -> "comedy funny bear humor lighthearted"
 
         User query: "{query}"
-        """
+    """
     load_dotenv()
     api_key = os.getenv("OPENROUTER_API_KEY")
 
@@ -189,3 +191,143 @@ def enhance_query(query: str, method: str) -> str | None:
         )
 
     return responses.choices[0].message.content
+
+
+def _parse_ranked_ids(raw_response: str) -> list[int]:
+    regex_hits = re.findall(r"\[[^\[\]]*\]", raw_response)
+    candidates = [raw_response] + list(reversed(regex_hits))
+    for candidate in candidates:
+        cleaned = re.sub(r",\s*\]", "]", candidate)
+        try:
+            parsed = json.loads(cleaned)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(parsed, list):
+            ids: list[int] = []
+            for item in parsed:
+                if isinstance(item, bool):
+                    continue
+                try:
+                    ids.append(int(item))
+                except (ValueError, TypeError):
+                    continue
+            if ids:
+                return ids
+    return []
+
+
+def rerank_results(query:str, results: list[dict], rerank_method: str, limit: int) -> list[dict]:
+    if rerank_method == "cross_encoder":
+        if not results:
+            return []
+        pair = [[query, f"{doc.get('title', '')} - {doc.get('document', '')}"] for doc in results]
+        cross_encoder = CrossEncoder("cross-encoder/ms-marco-TinyBERT-L2-v2")
+        scores = cross_encoder.predict(pair)
+        for result in result:
+            result['cross_encoder_score'] = scores[results.index(result)]
+        sorted_results = sorted(results, key=lambda x: x['cross_encoder_score'], reverse=True)
+        return sorted_results[:limit]
+            
+        
+
+    load_dotenv()
+    api_key = os.getenv("OPENROUTER_API_KEY")
+    if not api_key:
+        raise RuntimeError("OPENROUTER_API_KEY environment variable not set")
+
+    client = OpenAI(
+        base_url="https://openrouter.ai/api/v1",
+        api_key=api_key,
+    )
+
+    if rerank_method == "individual":
+        for result in results:
+            prompt = f"""Rate how well this movie matches the search query.
+
+            Query: "{query}"
+            Movie: {result.get("title", "")} - {result.get("document", "")}
+
+            Consider:
+            - Direct relevance to query
+            - User intent (what they're looking for)
+            - Content appropriateness
+
+            Rate 0-10 (10 = perfect match).
+            Output ONLY the number in your response, no other text or explanation.
+
+            Score:"""
+
+            messages: list[ChatCompletionMessageParam] = [
+                {
+                    "role": "user",
+                    "content": prompt,
+                }
+            ]
+
+            responses = client.chat.completions.create(
+                model="openrouter/free",
+                messages=messages,
+            )
+
+            raw_score = (responses.choices[0].message.content or "").strip()
+            match = re.search(r"\d+(?:\.\d+)?", raw_score)
+            result["rerank_score"] = float(match.group() if match else 0.0)
+
+            time.sleep(3) # to avoid OpenRouter free-tier rate limits
+
+        reranked_results = sorted(results, key=lambda x: x['rerank_score'], reverse=True)
+    elif rerank_method == "batch":
+        doc_map = {doc['id']: doc for doc in results}
+        doc_list_str = "\n".join(
+            f"-  ID: {doc['id']}  | Title: {doc['title']}  | Description: {doc['document']}"
+            for doc in results
+        )
+
+        prompt = f"""Rank the movies listed below by relevance to the following search query.
+
+        Query: "{query}"
+
+        Movies:
+        {doc_list_str}
+
+        Return the movie IDs in order of relevance, best match first.
+
+        Your response must be a raw JSON array of integers.
+        Do not wrap the JSON in Markdown. Do not use a ```json code block.
+        Do not include any explanatory text.
+
+        For example:
+        [75, 12, 34, 2, 1]
+
+        Ranking:"""
+
+        messages = [{
+            "role": "user",
+            "content": prompt,
+        }]
+
+        responses = client.chat.completions.create(
+            model="openrouter/free",
+            messages=messages,
+        )
+
+        raw_response = (responses.choices[0].message.content or "").strip()
+        ranked_ids = _parse_ranked_ids(raw_response)
+
+        reranked_results = []
+        seen = set()
+        for doc_id in ranked_ids:
+            if doc_id in doc_map and doc_id not in seen:
+                seen.add(doc_id)
+                doc = doc_map[doc_id]
+                doc["rerank_rank"] = len(reranked_results) + 1
+                reranked_results.append(doc)
+
+        for doc in results:
+            if doc["id"] not in seen:
+                doc["rerank_rank"] = len(reranked_results) + 1
+                reranked_results.append(doc)
+        return reranked_results[:limit]
+    else:
+        raise ValueError(f"Unsupported rerank method: {rerank_method}")
+    return reranked_results[:limit]
