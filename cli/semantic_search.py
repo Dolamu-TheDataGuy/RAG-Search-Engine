@@ -317,7 +317,7 @@ class ChunkedSemanticSearch(SemanticSearch):
             results.append({
                 "id": movie_idx,
                 "title": movie["title"],
-                "document": movie["description"][:100],
+                "document": movie["description"],
                 "score": round(score, 3),
             })
         
