@@ -43,6 +43,8 @@ Quick refresher for how the search engines, cache files, and CLI commands fit to
 | `rerank_results()` (`cli/hybrid_search.py`) | OpenRouter (`https://openrouter.ai/api/v1`) via `openai.OpenAI` | `openrouter/free` | `OPENROUTER_API_KEY` (via `python-dotenv`) | `"individual"` (pointwise 0–10), `"batch"` (listwise JSON ID ranking) |
 | `cli/test_llm.py` | OpenRouter (`https://openrouter.ai/api/v1`) via `openai.OpenAI` | `openrouter/free` | `OPENROUTER_API_KEY` (via `python-dotenv`) | Standalone connectivity & token-usage test |
 
+- Note: `rerank_results(..., "cross_encoder")` bypasses OpenRouter completely and runs locally via `CrossEncoder("cross-encoder/ms-marco-TinyBERT-L2-v2")` with no API key required.
+
 ## 2. Attributes, Data Structures & Examples
 
 ### `SemanticSearch` (`cli/semantic_search.py`)
@@ -204,7 +206,7 @@ Composes both engines inside one search coordinator:
   {
       "id": 1,
       "title": "Inception",
-      "document": "A thief who steals corporate secrets...",  # truncated to 100 chars
+      "document": "A thief who steals corporate secrets...",  # full description from semantic leg; [:100] on BM25-only branch
       "bm25_score": 1.0,                                      # normalized [0.0, 1.0]
       "semantic_score": 0.884,                                # normalized [0.0, 1.0]
       "hybrid_score": 0.942,                                  # alpha*bm25 + (1-alpha)*semantic
@@ -375,7 +377,7 @@ These changes made the semantic and chunked retrieval engines **accurate, determ
 | **Cache architecture & portability** | Keyword search wrote to repo-root `CACHE_DIR`; semantic search wrote to relative `"cache/..."`; `build_chunk_embeddings` didn't create `cache/` at all (`FileNotFoundError` when run from `cli/`). | All three engines (keyword, document semantic, chunked semantic) read/write under `CACHE_DIR` (`<repo_root>/cache/`) and auto-create it via `os.makedirs(..., exist_ok=True)`. | Every CLI command works from any directory, no orphaned `cli/cache/` folders are created, and all cached artifacts live in one predictable place. |
 | **Cache freshness & API consistency** | `load_or_create_embeddings` silently kept stale vectors if the corpus size changed, and returned `None` on a cache miss instead of the newly built array. | Rebuilds automatically on both missing and stale caches, and consistently returns the NumPy embeddings array on every code path. | Updating `data/movies.json` no longer produces silent index-to-document mismatches, and callers can rely on the return value without checking `self.embeddings` manually. |
 | **Chunking robustness** | `semantic_chunk` returned `[]` for 1-sentence texts when `overlap=1`, returned `[""]` on empty text, and entered an infinite loop if `overlap >= max_chunk_size`. | Validates parameters (`ValueError` on invalid bounds), returns `[]` on empty text, and preserves short/1-sentence inputs as a single chunk. | Safe for arbitrary CLI inputs and future datasets with short blurbs or empty fields—no silent document loss and no hung processes. |
-| **Maintainability & onboarding** | `cli/semantic_search.py` had no docstrings or complete type hints, and `README.md` was out of sync with newer CLI commands (`embed_chunks`, `embed_query`). | Full Google-style docstrings + type annotations in `cli/semantic_search.py`, plus unified documentation and synced `README.md`. | Returning to the project after weeks away takes minutes instead of re-reading every line to remember schemas, invariants, and cache contracts. |
+| **Maintainability & onboarding** | `cli/semantic_search.py` had no docstrings or complete type hints, and `README.md` was out of sync with newer CLI commands (`embed-chunks`, `embed_query`). | Full Google-style docstrings + type annotations in `cli/semantic_search.py`, plus unified documentation and synced `README.md`. | Returning to the project after weeks away takes minutes instead of re-reading every line to remember schemas, invariants, and cache contracts. |
 
 **Downstream impact on Hybrid Search & RAG:**
 1. **Consistent document identity:** Both `InvertedIndex.docmap` and `SemanticSearch.document_map` reliably key movies by `document["id"]`, so merging ranked lists by movie ID aligns scores accurately across engines.
@@ -944,16 +946,16 @@ combined[doc_id] = {
 
 ### [2026-12-26 14:49 +01:00] LLM Batch Reranking Bug #1 (Fixed): `KeyError: 'rerank_score'` in `rrf-search` CLI Output (`cli/hybrid_search_cli.py`)
 
-#### What is wrong (Before)
+#### What went wrong (Before)
 ```python
-# Current (cli/hybrid_search.py — rerank_results)
+# Before (cli/hybrid_search.py — rerank_results)
 # individual branch attaches:
 result["rerank_score"] = float(match.group() if match else 0.0)
 # batch branch attaches:
 doc["rerank_rank"] = rank
 ```
 ```python
-# Current (cli/hybrid_search_cli.py — rrf-search print loop)
+# Before (cli/hybrid_search_cli.py — rrf-search print loop)
 for i, res in enumerate(results, start=1):
     print(f"{i}.  {res['title']}")
     if args.rerank_method:
@@ -968,9 +970,9 @@ for i, res in enumerate(results, start=1):
 2. **Unconditional key access on truthy `--rerank-method`:** Checking `if args.rerank_method:` treats every reranking method identically and immediately indexes `res['rerank_score']`. Running `--rerank-method batch` completes the LLM call (spending tokens/quota) and then crashes on the first printed item with `KeyError: 'rerank_score'`.
 3. **Extensibility concern:** Future rerankers (e.g., cross-encoders outputting unbounded logits rather than `/10` scores) also have their own metric semantics and display formats.
 
-#### Recommended Fix (After)
+#### How it was fixed (After)
 ```python
-# Target (cli/hybrid_search_cli.py — rrf-search print loop)
+# After (cli/hybrid_search_cli.py — rrf-search print loop)
 for i, res in enumerate(results, start=1):
     print(f"{i}.  {res['title']}")
     if args.rerank_method == "individual":
@@ -989,9 +991,9 @@ for i, res in enumerate(results, start=1):
 
 ### [2026-12-26 15:46 +01:00] LLM Batch Reranking Bug #2 (Fixed): Rank Gaps, Duplicate Ranks, and Rank Inversion on Hallucinated or Duplicate IDs (`cli/hybrid_search.py`)
 
-#### What is wrong (Before)
+#### What went wrong (Before)
 ```python
-# Current (cli/hybrid_search.py — rerank_results, batch branch)
+# Before (cli/hybrid_search.py — rerank_results, batch branch)
 reranked_results = []
 seen = set()
 for rank, raw_id in enumerate(ranked_ids, start=1):
@@ -1016,9 +1018,9 @@ return reranked_results[:limit]
    - **Duplicate ranks:** With `[75, 20, 10]`, both `doc_10` (from `rank=3`) and fallback `doc_30` (from `len(reranked_results) + 1 = 3`) receive `rerank_rank = 3`.
    - **Rank inversion:** With `[75, 20, 20, 10]`, `doc_10` gets `rerank_rank = 4` while omitted fallback `doc_30` gets `rerank_rank = 3` — giving an unranked fallback movie a better rank number than a movie explicitly ranked by the LLM.
 
-#### Recommended Fix (After)
+#### How it was fixed (After)
 ```python
-# Target (cli/hybrid_search.py — rerank_results, batch branch)
+# After (cli/hybrid_search.py — rerank_results, batch branch)
 reranked_results = []
 seen = set()
 for raw_id in ranked_ids:
@@ -1044,9 +1046,9 @@ return reranked_results[:limit]
 
 ### [2026-12-26 16:34 +01:00] LLM Batch Reranking Bug #3 (Fixed): Greedy Regex & Unguarded JSON / `int()` Parsing (`cli/hybrid_search.py`)
 
-#### What is wrong (Before)
+#### What went wrong (Before)
 ```python
-# Current (cli/hybrid_search.py — rerank_results, batch branch)
+# Before (cli/hybrid_search.py — rerank_results, batch branch)
 raw_response = (responses.choices[0].message.content or "").strip()
 
 # Extract JSON array from the response
@@ -1064,9 +1066,9 @@ for rank, raw_id in enumerate(ranked_ids, start=1):
 2. **Malformed JSON inside brackets (`json.JSONDecodeError`):** Trailing commas (`[12, 45, 3,]`), single quotes, or unquoted text inside `[...]` trigger an unhandled `JSONDecodeError` instead of falling back to the RRF order.
 3. **Valid JSON with wrong element types (`TypeError` / `ValueError` + `bool` trap):** Valid JSON arrays like `[{"id": 12}]`, `["Paddington"]`, or `[[12, 45]]` crash `int(raw_id)`. Additionally, Python `bool` is a subclass of `int` (`int(True) == 1`), so `[true]` could silently match movie ID `1`.
 
-#### Recommended Fix (After)
+#### How it was fixed (After)
 ```python
-# Target (cli/hybrid_search.py — helper used by rerank_results, batch branch)
+# After (cli/hybrid_search.py — helper used by rerank_results, batch branch)
 def _parse_ranked_ids(raw_response: str) -> list[int]:
     regex_hits = re.findall(r"\[[^\[\]]*\]", raw_response)
     candidates = [raw_response] + list(reversed(regex_hits))

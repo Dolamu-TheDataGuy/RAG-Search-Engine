@@ -514,11 +514,11 @@ For internal class layouts, full method/function references, attribute schemas, 
 
 ## Project structure
 
-```
+```text
 RAG-Search-Engine/
 ├── cli/
 │   ├── keyword_search_cli.py     # CLI for keyword search (build, search, tf, idf, bm25…)
-│   ├── semantic_search_cli.py    # CLI for semantic search (embed, search, chunk, embed-chunks, search-chunked…)
+│   ├── semantic_search_cli.py    # CLI for semantic search (verify, embed_text, search, chunk, embed-chunks, search-chunked…)
 │   ├── semantic_search.py        # SemanticSearch & ChunkedSemanticSearch: embeddings, cosine, chunking, chunked search
 │   ├── hybrid_search_cli.py      # CLI for hybrid search (normalize, weighted-search, rrf-search + --enhance & --rerank-method)
 │   ├── hybrid_search.py          # HybridSearch (weighted & RRF), normalize_scores, hybrid_score, rrf_score, enhance_query, rerank_results, _parse_ranked_ids
@@ -534,7 +534,7 @@ RAG-Search-Engine/
 │   ├── movies.json               #   not committed (.gitignore)
 │   └── stopwords.txt
 ├── cache/                        # Auto-generated index & embeddings (git-ignored)
-├── .env                          # Local API key (OPENROUTER_API_KEY, git-ignored — required for --enhance / test_llm.py)
+├── .env                          # Local API key (OPENROUTER_API_KEY, git-ignored — required for --enhance, LLM reranking & test_llm.py)
 ├── .github/workflows/demo.yml    # CI scaffold
 ├── pyproject.toml                # Dependencies (Python ≥ 3.12) & mypy config
 ├── uv.lock                       # Locked dependency versions (git-ignored)
@@ -549,7 +549,7 @@ RAG-Search-Engine/
 
 **Prerequisites:** Python 3.12+.
 
-This project uses [`uv`](https://docs.astral.sh/uv/) (a `uv.lock` is included), but plain `pip` works too.
+This project uses [`uv`](https://docs.astral.sh/uv/) (which generates a local `uv.lock` on `uv sync`), and plain `pip` works too.
 
 ```bash
 # 1. Clone
@@ -614,7 +614,7 @@ The corpus and stopwords live in `data/` and are **git-ignored**, so you provide
 
 **`data/stopwords.txt`** — one stopword per line (common words filtered out before indexing):
 
-```
+```text
 the
 a
 an
@@ -749,7 +749,7 @@ $ python hybrid_search_cli.py weighted-search "dream heist" --alpha 0.5 --limit 
 
 ```text
 $ python hybrid_search_cli.py rrf-search "that bear movie where leo gets attacked" --k 60 --limit 3 --enhance rewrite
-Enhanced query (rewrite):  'that bear movie where leo gets attacked' -> 'The Revenant Leonardo DiCaprio bear attack
+Enhanced query (rewrite):  'that bear movie where leo gets attacked' -> 'The Revenant Leonardo DiCaprio bear attack'
 1. The Revenant
  RRF Score: 0.033
  BM25 Rank: 1, Semantic Rank: 1

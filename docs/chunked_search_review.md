@@ -1,5 +1,8 @@
 # Semantic & Chunked Search — Bug-Fix Review Notes
 
+> [!NOTE]
+> These original review notes have been merged into the unified documentation at [`docs/Architecture_Lesson_Learnt.md`](./Architecture_Lesson_Learnt.md), which is the up-to-date reference for the full codebase.
+
 A structured breakdown of the changes made in `cli/semantic_search.py` and the documentation, **why** they were necessary, and **how they change the behavior and reliability of the entire search engine** compared to its initial state.
 
 ---
@@ -23,7 +26,7 @@ These changes were made to ensure the semantic and chunked retrieval engines are
 | **Cache architecture & portability** | Keyword search wrote to repo-root `CACHE_DIR`; semantic search wrote to relative `"cache/..."`; `build_chunk_embeddings` didn't create `cache/` at all (`FileNotFoundError` when run from `cli/`). | All three engines (keyword, document semantic, chunked semantic) read/write under `CACHE_DIR` (`<repo_root>/cache/`) and auto-create it via `os.makedirs(..., exist_ok=True)`. | Every CLI command works from any directory, no duplicate/orphaned `cli/cache/` folders are created, and all cached artifacts live in one predictable place. |
 | **Cache freshness & API consistency** | `load_or_create_embeddings` silently kept stale vectors if the corpus size changed, and returned `None` on a cache miss instead of the newly built array. | Rebuilds automatically on both missing and stale caches, and consistently returns the NumPy embeddings array on every code path. | Updating `data/movies.json` no longer produces silent index-to-document mismatches, and callers can rely on the return value without checking `self.embeddings` manually. |
 | **Chunking robustness** | `semantic_chunk` returned `[]` for 1-sentence texts when `overlap=1`, returned `[""]` on empty text, and entered an infinite loop if `overlap >= max_chunk_size`. | Validates parameters (`ValueError` on invalid bounds), returns `[]` on empty text, and preserves short/1-sentence inputs as a single chunk. | Safe for arbitrary CLI inputs and future datasets with short blurbs or empty fields — no silent document loss and no hung processes. |
-| **Maintainability & onboarding** | `cli/semantic_search.py` had no docstrings or complete type hints, and `README.md` was out of sync with newer CLI commands (`embed_chunks`, `embed_query`). | Full Google-style docstrings + type annotations in `cli/semantic_search.py`, plus `docs/architecture.md`, `docs/chunked_search_review.md`, and synced `README.md`. | Returning to the project after weeks away takes minutes instead of re-reading every line to remember schemas, invariants, and cache contracts. |
+| **Maintainability & onboarding** | `cli/semantic_search.py` had no docstrings or complete type hints, and `README.md` was out of sync with newer CLI commands (`embed-chunks`, `embed_query`). | Full Google-style docstrings + type annotations in `cli/semantic_search.py`, plus `docs/Architecture_Lesson_Learnt.md`, `docs/chunked_search_review.md`, and synced `README.md`. | Returning to the project after weeks away takes minutes instead of re-reading every line to remember schemas, invariants, and cache contracts. |
 
 ### Downstream Impact on Hybrid Search & RAG
 
@@ -164,9 +167,9 @@ Before diving into each fix, here is an explicit guide to every attribute and sh
 - **What it is:** The absolute path to the single shared `<repo_root>/cache` folder, computed relative to `search_utils.py`'s file location (`__file__`) rather than the terminal's current working directory.
 - **Example:**
   ```python
-  CACHE_DIR = "/home/dolzy/workspace/.../rag-search-engine/cache"
+  CACHE_DIR = "/path/to/rag-search-engine/cache"
   os.path.join(CACHE_DIR, "chunk_embeddings.npy")
-  # "/home/dolzy/workspace/.../rag-search-engine/cache/chunk_embeddings.npy"
+  # "/path/to/rag-search-engine/cache/chunk_embeddings.npy"
   ```
 
 ### How All Chunked Attributes Fit Together During `search_chunks`
@@ -353,6 +356,6 @@ Verified with automated checks covering:
 ## Remaining Optional Improvements (Not Applied Yet)
 
 1. **Vectorize cosine similarity** in `search_chunks` with NumPy matrix-vector multiplication (`(chunk_embeddings @ query_embedding) / norms`) instead of a Python loop over every chunk.
-2. **Align `search_chunks` score precision**: the return type hint & docstring were fixed to `list[dict[str, Any]]` (see [`docs/architecture.md`](./architecture.md)), while `round(score, 3)` can still be updated to `round(float(score), 4)` to match `:.4f` CLI printing and avoid `np.float32` scalars.
+2. **Align `search_chunks` score precision**: the return type hint & docstring were fixed to `list[dict[str, Any]]` (see [`docs/Architecture_Lesson_Learnt.md`](./Architecture_Lesson_Learnt.md)), while `round(score, 3)` can still be updated to `round(float(score), 4)` to match `:.4f` CLI printing and avoid `np.float32` scalars.
 3. **Cache consistency check** in `load_or_create_chunk_embeddings` (`len(self.chunk_embeddings) == len(self.chunk_metadata)`).
 4. **CLI naming consistency**: unify subcommand naming across `cli/semantic_search_cli.py` (currently `embed-chunks`, `semantic-chunk`, `search-chunked` use hyphens while `embed_text`, `verify_embeddings`, `embed_query` use underscores) and wrap `search-chunked` setup in a helper function in `cli/semantic_search.py`.
